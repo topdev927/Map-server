@@ -3,5 +3,7 @@ uvicorn
 python-multipart
 pdfplumber
 pydantic
+sqlalchemy
+psycopg[binary]   # Postgres for driver accounts (DATABASE_URL)
 # optional, only if you ever use the paid Anthropic reader (EXTRACTOR=claude):
 # anthropic

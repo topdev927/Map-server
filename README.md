@@ -10,7 +10,9 @@ The app people use is in `../frontend` and only needs this server's address.
    - Windows: `python -m venv venv`, then `venv\Scripts\activate`, then `pip install -r requirements.txt`
    - Mac: `python3 -m venv venv`, then `source venv/bin/activate`, then `pip install -r requirements.txt`
 3. Start: `python -m uvicorn app:app --port 8000 --reload` (Ctrl+C stops it).
-   Check: http://localhost:8000/health shows `{"ok":true,"auth":false}`.
+   Check: http://localhost:8000/health shows `{"ok":true,"accounts":true}`.
+   Driver accounts are kept in `accounts.db` in this folder. Password reset emails are written to this
+   window instead of being sent (no `SMTP_HOST` set).
 
 ## Put it online
 
@@ -19,9 +21,10 @@ Google Cloud Run, a VPS) with this folder as the root, HTTPS on, and these setti
 
 | Environment variable | What it does |
 |---|---|
-| `APP_PASSWORD` | the password users type. **Required on a public server**; without it anyone can use it |
-| `APP_SECRET` | signs logins; a long random text: `python -c "import secrets;print(secrets.token_hex(32))"` |
-| `WEB_ORIGINS` | optional: only these web addresses of the frontend may call the server, e.g. `https://routes-app.example.com` (comma-separated). Unset = any address (the password still protects it) |
+| `APP_SECRET` | signs logins; a long random text: `python -c "import secrets;print(secrets.token_hex(32))"`. **Required on a public server** (without it, every restart logs all drivers out) |
+| `DATABASE_URL` | the driver accounts database, e.g. Render Postgres's *Internal Database URL*. **Required on a host without a persistent disk** (otherwise accounts are lost on restart) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_FROM` | an email provider's SMTP login, for password reset codes (see `mailer.py`) |
+| `WEB_ORIGINS` | optional: only these web addresses of the frontend may call the server, e.g. `https://routes-app.example.com` (comma-separated). Unset = any address (the login still protects it) |
 | `OVERPASS_ENDPOINTS` | optional: your own / paid map-data server, e.g. `https://…/api/interpreter` (free public ones are used otherwise) |
 | `OVERPASS_HEADER` | optional: key header for that server, e.g. `Authorization: Bearer <key>` |
 | `ANTHROPIC_API_KEY` | optional: paid reader for permits from new states (see below) |

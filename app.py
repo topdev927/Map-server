@@ -1,28 +1,37 @@
 """Permit Route server: the HTTP API used by the Permit Route app (../frontend: web, Android, iOS).
 The app is hosted separately and only needs this server's address.
 
-GET  /             -> {service, ok}  (shows the server is up)
-POST /v1/login    {password} -> {token}            (only when APP_PASSWORD is set)
-POST /v1/extract   multipart PDF  -> {leg, problems, needs_review}
-POST /v1/route     {legs, start?, end?} -> {geojson, warnings, needs_review}
-GET  /health       -> {ok, auth}
+GET  /                  -> {service, ok}  (shows the server is up)
+GET  /health            -> {ok, accounts}
+Accounts (no login needed):
+POST /v1/signup         {email, password, name?, company?, phone?} -> {token, user}   (starts the free month)
+POST /v1/login          {email, password} -> {token, user}
+POST /v1/password/forgot {email} -> {ok}            (emails a 6-digit code)
+POST /v1/password/reset  {email, code, password} -> {token, user}
+Logged in ("Authorization: Bearer <token>"):
+GET  /v1/me             -> {user}         (profile + access: active, plan, until, days_left)
+PATCH /v1/me            {name?, company?, phone?} -> {user}
+POST /v1/me/password    {current, new} -> {token, user}   (other devices are logged out)
+POST /v1/me/delete      {password} -> {ok}
+Logged in AND access (free month or paid; otherwise 402):
+POST /v1/extract        multipart PDF  -> {leg, problems, needs_review}
+POST /v1/order          {legs} -> {legs, confident}
+POST /v1/route          {legs, start?, end?} -> {geojson, warnings, needs_review}
 
 Run:  uvicorn app:app --host 0.0.0.0 --port 8000
 Settings (environment variables):
-  APP_PASSWORD   password for the web page and the apps; unset = no login (local use only!)
-  APP_SECRET     signs login tokens; set a long random value on a public server
+  APP_SECRET     signs login tokens; a long random value (required on a public server, or every
+                 restart logs everyone out)
+  DATABASE_URL   the accounts database (Postgres on the host); unset = SQLite file DATA_DIR/accounts.db
+  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM   for password reset emails (mailer.py)
   WEB_ORIGINS    web addresses of the frontend allowed to call the API, comma-separated
                  (e.g. https://routes-app.example.com); unset = any address may call it.
-                 Safe either way: the login is a token in a header, not a cookie, so the password protects the API.
+                 Safe either way: the login is a token in a header, not a cookie.
 """
-import base64
-import hashlib
-import hmac
 import json
 import logging
 import os
 import io
-import secrets
 import time
 import traceback
 
@@ -34,6 +43,8 @@ import extract_route as X
 import geocode as G
 import reader
 import route_builder as RB
+import accounts as A
+import mailer
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
 app = FastAPI(title="Permit route service")
@@ -44,65 +55,161 @@ app.add_middleware(CORSMiddleware,
                    allow_origins=_ORIGINS or ["*"],
                    # Flutter web while developing: flutter run -d chrome serves on localhost:<port>
                    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?" if _ORIGINS else None,
-                   allow_methods=["POST", "GET"], allow_headers=["*"])
+                   allow_methods=["POST", "GET", "PATCH"], allow_headers=["*"])
 
 
 @app.get("/")
 def root():
     return {"service": "Permit Route server", "ok": True}
 
-# ---- login ------------------------------------------------------------------------------
-# One shared password (APP_PASSWORD).  A successful login returns a signed token that the
-# page / app sends as "Authorization: Bearer <token>".  Tokens work across origins (the
-# mobile apps), unlike cookies.
-TOKEN_DAYS = 30
+# ---- accounts ---------------------------------------------------------------------------
+# Each driver has an account (accounts.py).  Sign-up and login return a signed token that the
+# app sends as "Authorization: Bearer <token>".  Reading permits and drawing routes need an
+# account with access: the free month after sign-up, later a paid plan.
+app.state.accounts = A.Accounts()
+app.state.send_mail = mailer.send   # swappable for tests
 
 
-_FALLBACK_SECRET = secrets.token_hex(32)   # without APP_SECRET, a restart logs everyone out
+def _accounts() -> A.Accounts:
+    return app.state.accounts
 
 
-def _secret():
-    return (os.environ.get("APP_SECRET") or _FALLBACK_SECRET).encode()
+def _fail(e: A.AccountError):
+    raise HTTPException(e.status, e.message)
 
 
-def _sign(msg):
-    return base64.urlsafe_b64encode(hmac.new(_secret(), msg.encode(), hashlib.sha256).digest()).decode().rstrip("=")
-
-
-def make_token():
-    exp = str(int(time.time()) + TOKEN_DAYS * 86400)
-    return f"{exp}.{_sign(exp)}"
-
-
-def token_ok(tok):
-    try:
-        exp, sig = tok.split(".", 1)
-        return hmac.compare_digest(sig, _sign(exp)) and int(exp) > time.time()
-    except (ValueError, AttributeError):
-        return False
-
-
-def require_login(authorization: str | None = Header(default=None)):
-    if not os.environ.get("APP_PASSWORD"):
-        return
+def current_user(authorization: str | None = Header(default=None)):
     tok = (authorization or "").removeprefix("Bearer ").strip()
-    if not token_ok(tok):
+    user = _accounts().user_from_token(tok) if tok else None
+    if not user:
         raise HTTPException(401, "Please log in.")
+    return user
+
+
+def require_access(user=Depends(current_user)):
+    if not A.Accounts.has_access(user):
+        msg = ("Your free month has ended." if user["plan"] == "trial" else "Your subscription has ended.")
+        raise HTTPException(402, msg + " Choose a plan on the Payment page to keep using the map.")
+    return user
+
+
+def _session(user):
+    return {"token": _accounts().make_token(user), "user": A.Accounts.public(user)}
+
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+    company: str = ""
+    phone: str = ""
 
 
 class LoginRequest(BaseModel):
+    email: str
     password: str
+
+
+class ProfileRequest(BaseModel):
+    name: str | None = None
+    company: str | None = None
+    phone: str | None = None
+
+
+class PasswordRequest(BaseModel):
+    current: str
+    new: str
+
+
+class DeleteRequest(BaseModel):
+    password: str
+
+
+class ForgotRequest(BaseModel):
+    email: str
+
+
+class ResetRequest(BaseModel):
+    email: str
+    code: str
+    password: str
+
+
+@app.post("/v1/signup")
+def signup(req: SignupRequest):
+    try:
+        user = _accounts().signup(req.email, req.password, name=req.name, company=req.company, phone=req.phone)
+    except A.AccountError as e:
+        _fail(e)
+    return _session(user)
 
 
 @app.post("/v1/login")
 def login(req: LoginRequest):
-    pw = os.environ.get("APP_PASSWORD")
-    if not pw:
-        return {"token": ""}
-    if not hmac.compare_digest(req.password.encode(), pw.encode()):
+    try:
+        user = _accounts().login(req.email, req.password)
+    except A.AccountError as e:
         time.sleep(1)      # slows down guessing
-        raise HTTPException(401, "Wrong password.")
-    return {"token": make_token(), "days": TOKEN_DAYS}
+        _fail(e)
+    return _session(user)
+
+
+@app.get("/v1/me")
+def me(user=Depends(current_user)):
+    return {"user": A.Accounts.public(user)}
+
+
+@app.patch("/v1/me")
+def update_me(req: ProfileRequest, user=Depends(current_user)):
+    try:
+        user = _accounts().update_profile(user["id"], **req.model_dump())
+    except A.AccountError as e:
+        _fail(e)
+    return {"user": A.Accounts.public(user)}
+
+
+@app.post("/v1/me/password")
+def change_password(req: PasswordRequest, user=Depends(current_user)):
+    try:
+        user = _accounts().change_password(user["id"], req.current, req.new)
+    except A.AccountError as e:
+        time.sleep(1)
+        _fail(e)
+    return _session(user)   # logins on other devices end; this one gets a new token
+
+
+@app.post("/v1/me/delete")
+def delete_me(req: DeleteRequest, user=Depends(current_user)):
+    try:
+        _accounts().delete(user["id"], req.password)
+    except A.AccountError as e:
+        time.sleep(1)
+        _fail(e)
+    return {"ok": True}
+
+
+@app.post("/v1/password/forgot")
+def forgot_password(req: ForgotRequest):
+    """Emails a 6-digit code.  Answers the same whether or not the email has an account."""
+    hit = _accounts().start_reset(req.email)
+    if hit:
+        user, code = hit
+        subject, text = mailer.reset_code_email(code, A.RESET_MINUTES)
+        try:
+            app.state.send_mail(user["email"], subject, text)
+        except mailer.MailError:
+            raise HTTPException(503, "The email could not be sent right now. Try again in a few minutes.") from None
+    return {"ok": True, "minutes": A.RESET_MINUTES}
+
+
+@app.post("/v1/password/reset")
+def reset_password(req: ResetRequest):
+    try:
+        user = _accounts().finish_reset(req.email, req.code, req.password)
+    except A.AccountError as e:
+        time.sleep(1)
+        _fail(e)
+    return _session(user)
 
 # swappable for tests
 app.state.llm = None   # optional paid backend override (tests)
@@ -124,7 +231,7 @@ class RouteRequest(BaseModel):
     end: LatLon | None = None
 
 
-@app.post("/v1/order", dependencies=[Depends(require_login)])
+@app.post("/v1/order", dependencies=[Depends(require_access)])
 def order(req: OrderRequest):
     ordered, confident = X.order_legs(req.legs)
     return {"legs": ordered, "confident": confident}
@@ -132,10 +239,10 @@ def order(req: OrderRequest):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "auth": bool(os.environ.get("APP_PASSWORD"))}
+    return {"ok": True, "accounts": True}
 
 
-@app.post("/v1/extract", dependencies=[Depends(require_login)])
+@app.post("/v1/extract", dependencies=[Depends(require_access)])
 def extract(file: UploadFile = File(...)):
     data = file.file.read(MAX_PDF_BYTES + 1)
     if len(data) > MAX_PDF_BYTES:
@@ -155,7 +262,7 @@ def extract(file: UploadFile = File(...)):
     return {"leg": leg, "problems": problems, "method": method, "needs_review": X.needs_review(leg, problems)}
 
 
-@app.post("/v1/route", dependencies=[Depends(require_login)])
+@app.post("/v1/route", dependencies=[Depends(require_access)])
 def route(req: RouteRequest):
     legs = req.legs
     if not legs:
@@ -186,20 +293,21 @@ def route(req: RouteRequest):
                      f"The first/last part of the trip may be missing.")
         return None, None
 
-    # each state's map data is downloaded at most once per request, even if we build twice
-    memo = {}
+    # A failed download is not retried within the request (the map servers are busy; retrying
+    # only makes the user wait longer).  Successful downloads are NOT kept here: the raw map
+    # data is large (hundreds of MB for a long trip) and is only needed while the graph is built.
+    # A second build (state by state, below) reads them back from the download cache on disk.
+    failed_fetch = {}
 
     def fetch(state, runs):
         key = (state, tuple(sorted({r.key for r in runs})))
-        if key not in memo:
-            try:
-                memo[key] = (True, app.state.fetch(state, runs))
-            except RB.MapDataError as e:
-                memo[key] = (False, e)
-        ok, val = memo[key]
-        if not ok:
-            raise val
-        return val
+        if key in failed_fetch:
+            raise failed_fetch[key]
+        try:
+            return app.state.fetch(state, runs)
+        except RB.MapDataError as e:
+            failed_fetch[key] = e
+            raise
 
     # never ask the user: trip start = first permit's origin, trip end = last permit's destination
     start, s_snap = ll(req.start, legs[0], "origin")

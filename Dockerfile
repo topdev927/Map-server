@@ -1,13 +1,14 @@
 # Permit Route server (API only; the app in ../frontend is hosted separately).
 #   cd server
 #   docker build -t permit-route-server .
-#   docker run -p 8000:8000 -e APP_PASSWORD=... -e APP_SECRET=... -v permit-data:/data permit-route-server
+#   docker run -p 8000:8000 -e APP_SECRET=... -e DATABASE_URL=... -v permit-data:/data permit-route-server
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8000 \
-    OVERPASS_CACHE_DIR=/data/overpass_cache
+    OVERPASS_CACHE_DIR=/data/overpass_cache \
+    DATA_DIR=/data
 
 WORKDIR /app
 COPY requirements.txt .
