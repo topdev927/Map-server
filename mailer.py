@@ -1,4 +1,4 @@
-"""Sends the app's emails (password reset codes).
+"""Sends the app's emails (sign-up and password reset codes).
 
 Settings (environment variables), from any email provider that offers SMTP
 (e.g. Brevo, Mailgun, SendGrid, Amazon SES, Google Workspace):
@@ -48,6 +48,13 @@ def send(to, subject, text):
     except (OSError, smtplib.SMTPException) as e:
         _log.error("email to %s failed: %s", to, e)
         raise MailError(str(e)) from e
+
+
+def signup_code_email(code, minutes):
+    return ("Your Permit Route sign-up code",
+            f"Your Permit Route sign-up code is: {code}\n\n"
+            f"Enter it in the Permit Route app within {minutes} minutes to create your account.\n\n"
+            "If you did not sign up for Permit Route, you can ignore this email.")
 
 
 def reset_code_email(code, minutes):

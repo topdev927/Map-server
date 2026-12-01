@@ -55,6 +55,8 @@ class Run:
         self.names, self.miles, self.flags = set(), 0.0, set()
         self.state_miles = {}     # permit miles per state (a road such as I-20 often runs on across a state line)
         self.steps = []           # (leg index, step index) of the permit steps this road was built from
+        self.frontage_miles = 0.0  # permit miles on a frontage road at the end of this road (see hop_limits)
+        self.detour_exits = []     # 'DETOUR: Exit 70 toward FM-84; Take Next Entrance after ...' -> ['70']
 
     def label(self):
         return self.raw
@@ -71,6 +73,12 @@ _DIR_WORDS = set(_DIRS) | set(_DIRS.values())
 _NOT_A_NAME = re.compile(r"^(STATE (ROAD|RD)|RAMP|EXIT|INTERSTATE|ROUTE|US HWY|U S|CONTACT|NOT |LOADED|DESTINATION|"
                          r"TRUCK|BUSINESS|BYPASS|FRONTAGE|IH ?HIGHWAY|EMPTY|ORIGIN)", re.I)
 _FRONTAGE_CODE = re.compile(r"[NSEW]FR$", re.I)     # 'CRAIG W FR' style frontage-road codes
+# 'Merge onto US82SFR e': the steps after it drive the frontage road (TX permits); 'Turn right onto
+# US82 e' / 'Continue straight on US377 s': back on a numbered road
+# TX: 'DETOUR: Exit 70 toward FM-84; Take Next Entrance after FM84/TEXOMA DRIVE'
+_DETOUR_EXIT = re.compile(r"\bDETOUR\b\W*EXIT\s+(\d+[A-Z]?)\b.*\bNEXT\s+ENTRANCE\b", re.I)
+_ONTO_FRONTAGE = re.compile(r"\b(?:ONTO|ON)\s+\S*?\d+\s?[NSEW]FR\b", re.I)
+_ONTO_ROAD = re.compile(r"\b(?:ONTO|ON)\s+(?!\S*\s*RAMP\b)\S", re.I)
 
 
 TRUNCATED_NAME_LEN = 25   # permits cut long names ('AMERICAN LEGION MEMORIAL HIGHW'); match those by prefix
@@ -128,6 +136,7 @@ def raw_key(s):
 def build_runs(legs):
     """Collapse the permit steps into the ordered list of roads to follow."""
     runs = []
+    on_frontage = False
     for li, leg in enumerate(legs):
         for si, s in enumerate(leg["steps"]):
             road = s.get("road")
@@ -142,8 +151,23 @@ def build_runs(legs):
             else:
                 r = Run(key, road, li, leg["state"])
                 runs.append(r)
+                on_frontage = False
             r.steps.append((li, si))
             r.miles += s.get("miles") or 0.0
+            # a step's miles are driven BEFORE its instruction: 'Merge onto US82SFR e' starts the
+            # frontage road for the next steps of this road
+            if s.get("kind") == "detour" or _DETOUR_EXIT.search(s.get("text") or ""):
+                m = _DETOUR_EXIT.search(s.get("text") or "")
+                ex = (m.group(1) if m else s.get("exit")) or ""
+                if ex and ex.upper() not in r.detour_exits:
+                    r.detour_exits.append(ex.upper())
+            if on_frontage:
+                r.frontage_miles += s.get("miles") or 0.0
+            text = s.get("text") or ""
+            if _ONTO_FRONTAGE.search(text):
+                on_frontage, r.frontage_miles = True, 0.0
+            elif _ONTO_ROAD.search(text):
+                on_frontage, r.frontage_miles = False, 0.0
             r.state_miles[leg["state"]] = r.state_miles.get(leg["state"], 0.0) + (s.get("miles") or 0.0)
             r.names |= _names(s.get("text") or "")
             if s.get("kind") == "not_permitted":
@@ -186,6 +210,7 @@ def way_matches(run, tags, way_legs):
 class Graph:
     def __init__(self):
         self.coord, self.adj, self.ways = {}, {}, {}
+        self.blocked = set()      # (node, node) edges the route may not drive (a permit detour's closed stretch)
 
     def add_overpass(self, data, leg_index):
         for el in data.get("elements", []):
@@ -271,10 +296,38 @@ def min_lengths(runs):
 HOP_MAX_M = 400
 HOP_STEP_M = 10        # hop metres are counted in these steps (part of the search state)
 HOP_COST = 3.0         # a hop costs triple, so permit roads and ramps are always preferred
-HOP_SPENT = 2 + HOP_MAX_M // HOP_STEP_M   # 'moved' value once a hop has ended: no hop metres left
+HOP_FRONTAGE_MAX_M = 1600   # longest hop allowed where the permit itself names a frontage road
 
 
-def _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra=None, min_len=None):
+def hop_limits(runs):
+    """Hop metres allowed when leaving each road.  A permit that ends a road on its frontage road
+    ('Merge onto US82SFR e', 0.30 mi, 'Take US377 Ramp') drives that far on a road the map often
+    leaves unnamed: allow the permit's frontage miles plus a margin there (TX: US-82 exit 624 at
+    Whitesboro; 412 m of frontage road, so with 400 m the route drove 4 miles on and turned back)."""
+    return [max(HOP_MAX_M, min(HOP_FRONTAGE_MAX_M, 1.5 * r.frontage_miles * 1609.344 + 100))
+            for r in runs]
+
+
+def hop_spent(hop_max):
+    """'moved' value once a hop has ended: no hop metres left."""
+    return 2 + int(max(hop_max, default=HOP_MAX_M)) // HOP_STEP_M
+
+
+HOP_SPENT = hop_spent([HOP_MAX_M])
+
+# _search memory guards (see there)
+MIN_LEN_LEVELS = 16          # metres-on-road levels kept per search state
+MIN_LEN_STEP_M = 200.0       # ... but never finer than this
+# Hard cap on queued labels: about 280 MB per million.  The 7-state sample trip (SC..NM, 57 roads)
+# needs 1.15 million with the permit's minimum miles.  Lower it on a small server (512 MB hosting).
+MAX_LABELS = int(os.environ.get("ROUTE_SEARCH_MAX_LABELS", "1500000"))
+
+
+class SearchTooLarge(Exception):
+    """_search hit MAX_LABELS: solve() retries with fewer constraints instead of running out of memory."""
+
+
+def _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra=None, min_len=None, hop_max=None):
     """Shortest drive through permit roads 0..K-1 in order.
 
     state = (node, road index, driven_on_this_road, previous node).
@@ -289,17 +342,32 @@ def _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra=None, min
     on long multi-state trips.
     Returns (list of states from start to goal, or None;  furthest road index driven on)."""
     min_len = min_len or [0.0] * K
+    hop_max = hop_max or [HOP_MAX_M] * K
+    spent = hop_spent(hop_max)
+    # Metres-on-road are compared in coarse steps.  Ramps count as on the road, so every loop
+    # through an interchange reaches the same state again having "driven more": compared exactly,
+    # each lap was a new label, and a long road (LA I-20, 162 mi -> 79 mi minimum) made millions
+    # of them until the server ran out of memory.  In steps, a state keeps at most
+    # MIN_LEN_LEVELS + 1 labels.  Leaving the road still needs the exact min_len.
+    step = [max(MIN_LEN_STEP_M, m / MIN_LEN_LEVELS) for m in min_len]
+
+    def level(k, cap):
+        return cap if cap >= min_len[k] else (cap // step[k]) * step[k]
+
     labels = []      # i -> (state, parent label index or -1)
-    done = {}        # state -> most metres-on-road of a label already expanded there
+    done = {}        # state -> highest metres-on-road level of a label already expanded there
     full = {}        # state -> least distance of a queued label that has driven min_len already
     pq = []
 
     def push(d, st, on_road, parent):
         cap = min(on_road, min_len[st[1]])
-        if done.get(st, -1.0) >= cap or d >= full.get(st, 1e18):
+        if done.get(st, -1.0) >= level(st[1], cap) or d >= full.get(st, 1e18):
             return
         if cap >= min_len[st[1]]:
             full[st] = d
+        if len(labels) >= MAX_LABELS:
+            raise SearchTooLarge(f"this trip is too large to draw in one go (route search stopped after "
+                                 f"{MAX_LABELS} steps). Try fewer permits at a time.")
         labels.append((st, parent))
         heapq.heappush(pq, (d, len(labels) - 1, cap))
 
@@ -310,9 +378,10 @@ def _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra=None, min
     while pq:
         d, i, on_road = heapq.heappop(pq)
         st = labels[i][0]
-        if done.get(st, -1.0) >= on_road:
+        lvl = level(st[1], on_road)
+        if done.get(st, -1.0) >= lvl:
             continue
-        done[st] = on_road
+        done[st] = lvl
         n, k, moved, p = st
         if moved and k > furthest:
             furthest = k
@@ -331,18 +400,22 @@ def _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra=None, min
         # (e.g. 'turn right onto the IH10 frontage road, take the IH10 ramp') may be driven
         hop_ok = moved and long_enough and k + 1 < K
         for m, length, wid in g.adj.get(n, ()):
-            if m == p:
+            if m == p or (n, m) in g.blocked:
                 continue
-            on_road = k in masks[wid]
-            if on_road or g.ways[wid]["link"]:
+            # (not called on_road: that is the metres driven on road k, used below; reusing the
+            # name reset it to 0/1 at every step, so no permit road ever reached its minimum
+            # length and every trip fell back to the search without them, taking shortcuts:
+            # LA I-220 1.8 of 16.8 mi, GA I-285 1.5 of 28.4 mi)
+            is_road = k in masks[wid]
+            if is_road or g.ways[wid]["link"]:
                 # moved > 1 means some hop metres are used up.  Back on the permit road the hop
                 # is over: mark it as fully spent (one value, not the exact metres, which would
                 # split the rest of the road into up to HOP_MAX_M / HOP_STEP_M copies of the search)
-                nm = HOP_SPENT if on_road and moved > 1 else (max(moved, 1) if on_road else moved)
+                nm = spent if is_road and moved > 1 else (max(moved, 1) if is_road else moved)
                 nxt.append(((m, k, nm, n), length))
             elif hop_ok:
                 used = moved - 1 + math.ceil(length / HOP_STEP_M)
-                if used * HOP_STEP_M <= HOP_MAX_M:
+                if used * HOP_STEP_M <= hop_max[k]:
                     nxt.append(((m, k, 1 + used, n), length * HOP_COST))
         if extra and k in extra:          # median crossings on a turnaround cross street
             for m, length in extra[k].get(n, ()):
@@ -352,6 +425,16 @@ def _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra=None, min
             # joining the next road restarts its metre count
             push(d + c, ns, on_road + c if ns[1] == k else 0.0, i)
     return None, furthest
+
+
+def _search_or_none(g, K, masks, nodes_by_run, starts, start_cost, ends, extra, min_len, hop_max):
+    """_search with the permit's minimum road lengths.  If that search grows too large (or runs
+    out of memory) it counts as 'not found', so the caller retries without the minimum lengths,
+    which keeps far fewer states: the route is still drawn, and the length check warns instead."""
+    try:
+        return _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra, min_len, hop_max)
+    except (SearchTooLarge, MemoryError):
+        return None, 0
 
 
 def _along(g, masks, k, src, limit_m):
@@ -370,6 +453,23 @@ def _along(g, masks, k, src, limit_m):
     return dist
 
 
+def _near(g, nodes, centres, radius_m):
+    """The nodes that lie within radius_m (at most ~1 km) of any centre node."""
+    cell = 0.01
+    grid = {}
+    for c in centres:
+        la, lo = g.coord[c]
+        grid.setdefault((int(la / cell), int(lo / cell)), []).append(g.coord[c])
+    out = set()
+    for n in nodes:
+        la, lo = g.coord[n]
+        ci, cj = int(la / cell), int(lo / cell)
+        if any(haversine_m(g.coord[n], c) <= radius_m
+               for di in (-1, 0, 1) for dj in (-1, 0, 1) for c in grid.get((ci + di, cj + dj), ())):
+            out.add(n)
+    return out
+
+
 def _within(g, nodes, centres, radius_m):
     """True if any of nodes lies within radius_m of any centre node."""
     cell = 0.01
@@ -386,6 +486,11 @@ def _within(g, nodes, centres, radius_m):
                     if haversine_m(g.coord[n], c) <= radius_m:
                         return True
     return False
+
+
+# A spot 'reached' only by turning back at an interchange lies beside a spot of the same road
+# that was reached sooner (the other carriageway): it is not that far along the road.
+TURNED_BACK_M = 150
 
 
 MEDIAN_M = 30          # widest median a turnaround may cross where the map has no crossover drawn
@@ -425,8 +530,78 @@ def _median_crossings(g, wids):
 CONNECTOR_MAX_MILES = 0.5
 
 
-def solve(g, runs, start_ll, end_ll, snap_m=3000, start_snap_m=None, end_snap_m=None):
+def _apply_detour(g, masks, k, exit_node, limit_m=5000):
+    """Permit detour 'Exit 70 ...; Take Next Entrance after ...' on road k: close the highway from
+    that exit to the next entrance ramp, and count the way round (exit ramp, frontage road, the
+    entrance ramp) as road k.  Returns True when done; nothing changes when the map lacks a piece."""
+    out = g.adj.get(exit_node, ())
+    if not any(g.ways[w]["link"] for _, _, w in out):
+        return False
+    main = [(m, w) for m, _, w in out if k in masks[w] and not g.ways[w]["link"]]
+    if len(main) != 1:
+        return False
+    # the highway from the exit to the first entrance ramp joining it
+    link_in = {}
+    closed, cur, prev, run_m, merge = [], exit_node, None, 0.0, None
+    while run_m < limit_m:
+        step = [(m, d, w) for m, d, w in g.adj.get(cur, ()) if m != prev and k in masks[w] and not g.ways[w]["link"]]
+        if len(step) != 1:
+            return False
+        m, d, _w = step[0]
+        closed.append((cur, m))
+        run_m += d
+        if m not in link_in:
+            link_in[m] = any(m2 == m and g.ways[w2]["link"]
+                             for n2 in _upstream(g, m) for m2, _, w2 in g.adj.get(n2, ()))
+        if link_in[m]:
+            merge = m
+            break
+        prev, cur = cur, m
+    if merge is None:
+        return False
+    # the way round: shortest drive from the exit to the merge without the closed stretch
+    shut = set(closed)
+    dist, back, pq = {exit_node: 0.0}, {}, [(0.0, exit_node)]
+    while pq:
+        d, n = heapq.heappop(pq)
+        if n == merge:
+            break
+        if d > dist.get(n, 1e18) or d > limit_m:
+            continue
+        for m, w_len, w in g.adj.get(n, ()):
+            if (n, m) in shut or (k in masks[w] and not g.ways[w]["link"] and n != exit_node and m != merge):
+                continue          # not back onto the highway before the entrance
+            nd = d + w_len
+            if nd < dist.get(m, 1e18):
+                dist[m], back[m] = nd, (n, w)
+                heapq.heappush(pq, (nd, m))
+    if merge not in back:
+        return False
+    n = merge
+    while n != exit_node:
+        n, w = back[n]
+        if not g.ways[w]["link"]:
+            masks[w] = masks[w] | {k}
+    g.blocked |= shut
+    return True
+
+
+def _upstream(g, node):
+    """Nodes with an edge into `node` (built once per graph)."""
+    rev = getattr(g, "_rev", None)
+    if rev is None:
+        rev = {}
+        for a, lst in g.adj.items():
+            for b, _, _ in lst:
+                rev.setdefault(b, []).append(a)
+        g._rev = rev
+    return rev.get(node, ())
+
+
+def solve(g, runs, start_ll, end_ll, snap_m=3000, start_snap_m=None, end_snap_m=None, detour_nodes=None):
+    """detour_nodes: {road index: map nodes of the exits a permit detour leaves the road at}."""
     K = len(runs)
+    g.blocked = set()
     masks, nodes_by_run = {}, [set() for _ in range(K)]
     # same result as way_matches() for every (road, way) pair, but each way is looked up by its
     # numbers and names instead of being compared with every permit road
@@ -450,6 +625,10 @@ def solve(g, runs, start_ll, end_ll, snap_m=3000, start_snap_m=None, end_snap_m=
         for k in m:
             nodes_by_run[k].update(w["nodes"])
     real_nodes = [set(s) for s in nodes_by_run]
+    for k, exits in (detour_nodes or {}).items():
+        for x in exits:
+            if x in nodes_by_run[k]:
+                _apply_detour(g, masks, k, x)
     short = [k for k in range(1, K - 1) if 0 < runs[k].miles <= CONNECTOR_MAX_MILES]
     for k in range(K):
         if not nodes_by_run[k] and k not in short:
@@ -470,20 +649,39 @@ def solve(g, runs, start_ll, end_ll, snap_m=3000, start_snap_m=None, end_snap_m=
     cross = [wid for wid, w in g.ways.items() if not masks[wid] and not w["link"]]
     extra = {}
     min_len = min_lengths(runs)
+    hop_max = hop_limits(runs)
     for k in short:
         cands = [wid for wid in cross if g.ways[wid]["legs"] & runs[k].legs]
         allowed = cands
         if runs[k - 1].miles > 0:
             # where did the route join the previous road, and how far along it should it leave it?
-            chain, _ = _search(g, k, masks, nodes_by_run, starts, start_cost, real_nodes[k - 1],
-                               extra, min_len[:k - 1] + [0.0])
+            chain, _ = _search_or_none(g, k, masks, nodes_by_run, starts, start_cost, real_nodes[k - 1],
+                                       extra, min_len[:k - 1] + [0.0], hop_max)
+            if chain is None and any(min_len[:k - 1]):
+                # an earlier road's permit miles cannot be met (the main search below falls back
+                # the same way).  Without a window, any cross street along the previous road
+                # could stand in for this one, and the route would turn far too early
+                # (TX: US-82 'turnaround' at FM 678 drawn 10 miles short of FM 678).
+                chain, _ = _search_or_none(g, k, masks, nodes_by_run, starts, start_cost, real_nodes[k - 1],
+                                           extra, None, hop_max)
             if chain:
                 entry = next(st[0] for st in chain if st[1] == k - 1)
                 want = runs[k - 1].miles * 1609.344
                 lo, hi = max(0.0, 0.6 * want - 500), 1.4 * want + 800
                 along = _along(g, masks, k - 1, entry, hi)
+                # _along may turn back through an interchange's ramps: then the other carriageway
+                # of a spot only lo/2 along counts as far enough (TX: US-82 at FM 678)
                 window = [n for n, d in along.items() if d >= lo and n in real_nodes[k - 1]]
-                if window:
+                early = [n for n, d in along.items() if d < lo and n in real_nodes[k - 1]]
+                if early:
+                    turned = _near(g, window, early, TURNED_BACK_M)
+                    window = [n for n in window if n not in turned]
+                if window and real_nodes[k] and _within(g, real_nodes[k], window, 600):
+                    # the map has this road, labelled, where the permit's miles point: no stand-in.
+                    # A closer cross street would otherwise win as the shorter drive (TX: an
+                    # FM 678 turnaround drawn at US-377 in Whitesboro, 7 miles short of FM 678)
+                    allowed = []
+                elif window:
                     allowed = [wid for wid in cands if _within(g, g.ways[wid]["nodes"], window, 600)]
         for wid in allowed:
             masks[wid] = masks[wid] | {k}
@@ -492,11 +690,11 @@ def solve(g, runs, start_ll, end_ll, snap_m=3000, start_snap_m=None, end_snap_m=
             raise NoPath(f"road #{k+1} '{runs[k].raw}' not found in the map data", road=k + 1)
         extra[k] = _median_crossings(g, [wid for wid, m in masks.items() if k in m and not g.ways[wid]["link"]])
 
-    chain, furthest = _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra, min_len)
+    chain, furthest = _search_or_none(g, K, masks, nodes_by_run, starts, start_cost, ends, extra, min_len, hop_max)
     if chain is None and any(min_len):
         # the permit's miles may simply be wrong: try again without the minimum lengths
         # (to_geojson then reports the length mismatch)
-        chain, furthest = _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra)
+        chain, furthest = _search(g, K, masks, nodes_by_run, starts, start_cost, ends, extra, hop_max=hop_max)
     if chain is None:
         k = furthest
         if k + 1 < K:
@@ -518,7 +716,7 @@ def solve(g, runs, start_ll, end_ll, snap_m=3000, start_snap_m=None, end_snap_m=
         per_run[k]["coords"].append(g.coord[b_[0]])
         if a_[1] == b_[1]:
             per_run[k]["metres"] += haversine_m(g.coord[a_[0]], g.coord[b_[0]])
-            if max(a_[2], 1) < b_[2] < HOP_SPENT:    # a hop piece (see HOP_MAX_M)
+            if max(a_[2], 1) < b_[2] < hop_spent(hop_max):    # a hop piece (see HOP_MAX_M)
                 hop = per_run[k].setdefault("hop", {"metres": 0.0, "at": g.coord[a_[0]], "names": []})
                 hop["metres"] += haversine_m(g.coord[a_[0]], g.coord[b_[0]])
                 wid = next((w for m, _, w in g.adj.get(a_[0], ()) if m == b_[0]), None)
@@ -772,17 +970,21 @@ def _merge(datas):
 
 
 def _saved(state):
-    """Everything downloaded earlier for this state (any permit), merged, and the road keys
-    that some download recorded as fully contained."""
-    datas, complete = [], set()
+    """Everything downloaded earlier for this state (any permit), merged; the road keys that
+    some download recorded as fully contained; and the downloads saved before roads were
+    recorded (merged), the only ones whose roads must be judged by their length."""
+    datas, legacy, complete = [], [], set()
     for p, roads in _state_downloads(state):
         try:
             with open(p, "rb") as fh:
-                datas.append(json.load(fh))
+                data = json.load(fh)
         except (OSError, ValueError):
             continue
+        datas.append(data)
+        if roads is None:
+            legacy.append(data)
         complete |= roads or set()
-    return _merge(datas), complete
+    return _merge(datas), complete, _merge(legacy)
 
 
 WHOLE_ROAD_MIN_MILES = 10   # a downloaded road is the whole road across the state; less is a cross-street scrap
@@ -810,25 +1012,28 @@ def _map_miles(data, run):
     return m / 1609.344
 
 
-def _saved_roads(have, complete, runs_in_leg, state):
+def _saved_roads(legacy, complete, runs_in_leg, state):
     """Permit roads that need no download: recorded as complete by an earlier download, or
-    (downloads saved before that was recorded) present in at least the length the permit
-    drives on them in this state and at least WHOLE_ROAD_MIN_MILES.  Pieces of a road that only
-    came along as another road's cross street do not count (a permit without miles would
-    otherwise accept a few hundred metres of US-11 as 'the road')."""
+    (in legacy: downloads saved before that was recorded) present in at least the length the
+    permit drives on them in this state and at least WHOLE_ROAD_MIN_MILES.  Pieces of a road
+    that only came along as another road's cross street do not count: a permit without miles
+    would otherwise accept a few hundred metres of US-11 as 'the road', and the cross-street
+    scraps of many downloads add up to many miles with gaps between them (US-82 west of
+    Sherman TX was missing that way).  So downloads that recorded their roads are never
+    measured: a road not on their list is only there in pieces."""
     out = set()
     for rs in _road_groups(runs_in_leg):
         k = rs[0].key
         here = sum(r.state_miles.get(state, 0.0) for r in rs)    # not the miles of the next state's permit
-        if k in complete or _map_miles(have, rs[0]) >= max(here, WHOLE_ROAD_MIN_MILES):
+        if k in complete or _map_miles(legacy, rs[0]) >= max(here, WHOLE_ROAD_MIN_MILES):
             out.add(k)
     return out
 
 
 def _reuse_earlier(state, runs_in_leg):
-    merged, complete = _saved(state)
+    merged, complete, legacy = _saved(state)
     need = {r.key for r in runs_in_leg if not (0 < r.miles <= CONNECTOR_MAX_MILES)}
-    return merged if merged["elements"] and need <= _saved_roads(merged, complete, runs_in_leg, state) else None
+    return merged if merged["elements"] and need <= _saved_roads(legacy, complete, runs_in_leg, state) else None
 
 
 # ---- download road by road ----------------------------------------------------------------
@@ -1014,10 +1219,10 @@ def _fetch_roads(state, runs_in_leg, endpoints=None, timeout=200, waits=RETRY_WA
         whole = _cache_get(overpass_query(state, runs_in_leg))
         if whole is not None:
             return whole
-        have, complete = _saved(state)
+        have, complete, legacy = _saved(state)
     else:
-        have, complete = {"elements": []}, set()
-    found = _saved_roads(have, complete, runs_in_leg, state)
+        have, complete, legacy = {"elements": []}, set(), {"elements": []}
+    found = _saved_roads(legacy, complete, runs_in_leg, state)
     todo = [rs for rs in _road_groups(runs_in_leg)
             if rs[0].key not in found
             # a road asked for before but not in the map under that name: don't ask again
@@ -1110,16 +1315,219 @@ def _fetch_query(state, q, endpoints=None, timeout=200, waits=RETRY_WAITS_S, use
     raise MapDataError(f"Could not download road data for {state}. " + " | ".join(errors))
 
 
-def build_trip(legs, start_ll, end_ll, fetch=fetch_leg_ways, start_snap_m=None, end_snap_m=None):
+# ---------------------------------------------------------------- junction addresses
+# TX permits give the trip's ends as a spot near a junction of two numbered roads:
+# 'SH0091, 0.0mi N of SH0091 & US0075', 'FM0423, 1.0mi S of FM0423 & US0380'.
+# A place-name search cannot find these, so the junction is found in the map data instead.
+_JUNCTION_TEXT = re.compile(r"^\s*(?P<road>[^,]+?)\s*,\s*(?P<mi>\d+(?:\.\d+)?)\s*MI(?:LES?)?\s+"
+                            r"(?P<dir>[NSEW]{1,2})\s+OF\s+(?P<a>[^&]+?)\s*&\s*(?P<b>[^\[\]]+?)\s*(?:\[.*)?$", re.I)
+_DIR_VEC = {"N": (1, 0), "S": (-1, 0), "E": (0, 1), "W": (0, -1),
+            "NE": (0.71, 0.71), "NW": (0.71, -0.71), "SE": (-0.71, 0.71), "SW": (-0.71, -0.71)}
+JUNCTION_GAP_M = 300     # the two roads' lines may pass this close without sharing a point (interchanges)
+
+
+def parse_junction(text, state):
+    """'FM0423, 1.0mi S of FM0423 & US0380' -> {'road': 'FM423', 'miles': 1.0, 'dir': 'S',
+    'a': 'FM423', 'b': 'US380'} (road keys), or None for any other kind of address."""
+    m = _JUNCTION_TEXT.match(text or "")
+    if not m:
+        return None
+    keys = {}
+    for part in ("road", "a", "b"):
+        k, _ = canon(m.group(part).strip(), state)
+        if not k:
+            return None
+        keys[part] = k
+    return {**keys, "miles": float(m.group("mi")), "dir": m.group("dir").upper(), "raw": {p: m.group(p).strip() for p in ("road", "a", "b")}}
+
+
+def fetch_junction_roads(state, keys, raws):
+    """Both junction roads, bare (no ramps or cross streets): one small query, cached like the rest."""
+    rs = [Run(k, raws[k], 0, state) for k in keys]
+    return _fetch_query(state, overpass_query(state, rs, road_only=True))
+
+
+def _road_lines(data, key):
+    """{node: [(next node, metres)]} (both directions) and {node: (lat, lon)} of the ways of one road."""
+    adj, coord = {}, {}
+    for el in data.get("elements", []):
+        if el.get("type") != "way" or "geometry" not in el:
+            continue
+        refs = [r.strip() for r in re.split(r"[;,]", el.get("tags", {}).get("ref", "")) if r.strip()]
+        if key not in {ref_key(r) for r in refs}:
+            continue
+        nodes, pts = el["nodes"], [(p["lat"], p["lon"]) for p in el["geometry"]]
+        for n, p in zip(nodes, pts):
+            coord[n] = p
+        for i in range(len(nodes) - 1):
+            d = haversine_m(pts[i], pts[i + 1])
+            adj.setdefault(nodes[i], []).append((nodes[i + 1], d))
+            adj.setdefault(nodes[i + 1], []).append((nodes[i], d))
+    return adj, coord
+
+
+def _samples(data, key, step_m=50.0):
+    """Points every ~step_m along one road's ways (map points on a straight road can be miles apart)."""
+    out = []
+    for el in data.get("elements", []):
+        if el.get("type") != "way" or "geometry" not in el:
+            continue
+        refs = [r.strip() for r in re.split(r"[;,]", el.get("tags", {}).get("ref", "")) if r.strip()]
+        if key not in {ref_key(r) for r in refs}:
+            continue
+        pts = [(p["lat"], p["lon"]) for p in el["geometry"]]
+        out.extend(pts[:1])
+        for a, b in zip(pts, pts[1:]):
+            n = max(1, int(haversine_m(a, b) // step_m))
+            out.extend((a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(1, n + 1))
+    return out
+
+
+def _junctions(pa, pb):
+    """Points where the two roads meet: shared map points, else their closest approach (an
+    interchange whose roads only connect by ramps), as (point, gap m) clusters."""
+    cell = 0.004
+    grid = {}
+    for p in pb:
+        grid.setdefault((int(p[0] // cell), int(p[1] // cell)), []).append(p)
+    hits = []
+    for p in pa:
+        i, j = int(p[0] // cell), int(p[1] // cell)
+        best = min((haversine_m(p, q) for di in (-1, 0, 1) for dj in (-1, 0, 1)
+                    for q in grid.get((i + di, j + dj), ())), default=None)
+        if best is not None and best <= JUNCTION_GAP_M:
+            hits.append((best, p))
+    hits.sort()
+    clusters = []        # one point per place: the closest approach there
+    for gap, p in hits:
+        if all(haversine_m(p, q) > 1500 for q, _ in clusters):
+            clusters.append((p, gap))
+    return clusters
+
+
+def _walk(adj, coord, src, metres, direction):
+    """Point `metres` along the road from src, on the branch that heads most in `direction`."""
+    if metres <= 0:
+        return coord[src]
+    vec = _DIR_VEC.get(direction)
+    dist, pq, ends = {src: 0.0}, [(0.0, src)], []
+    while pq:
+        d, n = heapq.heappop(pq)
+        if d > dist.get(n, 1e18):
+            continue
+        if d >= metres:
+            ends.append(n)
+            continue
+        nxt = [(m, d + w) for m, w in adj.get(n, ()) if d + w < dist.get(m, 1e18)]
+        if not adj.get(n) or (len(adj[n]) == 1 and n != src):
+            ends.append(n)        # the road ends before the stated miles
+        for m, dm in nxt:
+            dist[m] = dm
+            heapq.heappush(pq, (dm, m))
+    if not ends:
+        return None
+    o = coord[src]
+
+    def heading(n):
+        p = coord[n]
+        dy, dx = p[0] - o[0], (p[1] - o[1]) * math.cos(math.radians(o[0]))
+        L = math.hypot(dy, dx) or 1.0
+        return (dy * vec[0] + dx * vec[1]) / L if vec else 0.0
+    return coord[max(ends, key=lambda n: (heading(n), dist[n]))]
+
+
+def locate_junction(text, state, near, fetch_roads=fetch_junction_roads):
+    """Map point for a TX junction address, or None.  near: permit-road points next to this end
+    of the trip; when the two roads meet more than once, the meeting closest to them is taken."""
+    j = parse_junction(text, state)
+    if not j or j["a"] == j["b"]:
+        return None
+    keys = sorted({j["a"], j["b"], j["road"]})
+    raws = {j["a"]: j["raw"]["a"], j["b"]: j["raw"]["b"], j["road"]: j["raw"]["road"]}
+    data = fetch_roads(state, keys, raws)
+    found = _junctions(_samples(data, j["a"]), _samples(data, j["b"]))
+    if not found:
+        return None
+    if near:
+        found.sort(key=lambda c: min(haversine_m(c[0], q) for q in near))
+    point = found[0][0]
+    if j["miles"] <= 0:
+        return point
+    adj, coord = _road_lines(data, j["road"])
+    if not coord:
+        return None
+    src = min(coord, key=lambda n: haversine_m(coord[n], point))
+    return _walk(adj, coord, src, j["miles"] * 1609.344, j["dir"])
+
+
+def _run_points(g, run, legs_of_run=None, limit=4000):
+    """Some map points of one permit road (to pick the right junction when two roads meet twice)."""
+    pts = []
+    for w in g.ways.values():
+        refs = [r.strip() for r in re.split(r"[;,]", w["tags"].get("ref", "")) if r.strip()]
+        if run.key in {ref_key(r) for r in refs}:
+            pts.extend(g.coord[n] for n in w["nodes"][::4])
+            if len(pts) >= limit:
+                break
+    return pts
+
+
+def fetch_exit_nodes(state, exit_ref):
+    """Highway exits numbered exit_ref in the state (a small query, cached like the rest)."""
+    q = (f'[out:json][timeout:60];\narea["ISO3166-2"="{STATE_CODE(state)}"]["admin_level"="4"]->.a;\n'
+         f'node(area.a)["highway"="motorway_junction"]["ref"="{exit_ref}"];\nout;')
+    return _fetch_query(state, q)
+
+
+def build_trip(legs, start_ll, end_ll, fetch=fetch_leg_ways, start_snap_m=None, end_snap_m=None,
+               start_text=None, end_text=None, locate=locate_junction, fetch_exits=fetch_exit_nodes):
     """start_snap_m / end_snap_m: how far the point may be from the permit's first / last road
-    (bigger for points estimated from a town name or a state line)."""
+    (bigger for points estimated from a town name or a state line).
+    start_text / end_text: a junction address ('FM0423, 1.0mi S of FM0423 & US0380') to place
+    the start / end with when no point is given (see locate_junction)."""
     runs = build_runs(legs)
     g = Graph()
     for li, leg in enumerate(legs):
         in_leg = [r for r in runs if li in r.legs]
         g.add_overpass(fetch(leg["state"], in_leg), li)
-    per_run = solve(g, runs, start_ll, end_ll, start_snap_m=start_snap_m, end_snap_m=end_snap_m)
+    notes = []
+    for which, text in (("start", start_text), ("end", end_text)):
+        if not text or (start_ll if which == "start" else end_ll):
+            continue
+        leg = legs[0] if which == "start" else legs[-1]
+        # the junction is next to where the first road meets the second (last road: the one before it)
+        near_run = runs[1 if len(runs) > 1 else 0] if which == "start" else runs[-2 if len(runs) > 1 else -1]
+        try:
+            p = locate(text, leg["state"], _run_points(g, near_run))
+        except MapDataError:
+            p = None
+        how = "begins where the first permit road meets the second" if which == "start" else \
+              "ends just after joining the last permit road"
+        if p is None:
+            notes.append(f"Could not find the permit address '{text}' on the map, so the route {how}. "
+                         f"The first/last part of the trip may be missing.")
+        elif which == "start":
+            start_ll, start_snap_m = p, None
+        else:
+            end_ll, end_snap_m = p, None
+    detour_nodes = {}
+    for k, r in enumerate(runs):
+        for ex in r.detour_exits:
+            st = legs[min(r.legs)]["state"]
+            try:
+                ids = {n["id"] for n in fetch_exits(st, ex).get("elements", []) if n.get("type") == "node"}
+            except MapDataError:
+                ids = set()
+            found = {n for n in ids if n in g.coord}
+            if found:
+                detour_nodes.setdefault(k, set()).update(found)
+            else:
+                notes.append(f"road #{k+1} {r.raw}: the permit's detour at exit {ex} was not found on the map, "
+                             f"so the route stays on {r.raw} there. Check it on the map.")
+    per_run = solve(g, runs, start_ll, end_ll, start_snap_m=start_snap_m, end_snap_m=end_snap_m,
+                    detour_nodes=detour_nodes)
     gj, warnings = to_geojson(runs, per_run)
+    warnings = notes + warnings
     rep = _repeated_miles(per_run)
     if rep >= REPEAT_WARN_MILES:
         warnings.insert(0, f"The route drives {rep:.0f} mi of the same road twice (a loop). Usually a ramp is missing "

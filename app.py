@@ -4,7 +4,9 @@ The app is hosted separately and only needs this server's address.
 GET  /                  -> {service, ok}  (shows the server is up)
 GET  /health            -> {ok, accounts}
 Accounts (no login needed):
-POST /v1/signup         {email, password, name?, company?, phone?} -> {token, user}   (starts the free month)
+POST /v1/signup/code    {email, password, phone, name?, company?} -> {ok, email, minutes}   (emails a 6-digit code)
+POST /v1/signup         {email, password, phone, code, name?, company?} -> {token, user}
+                        (the free month: once per email and once per phone number)
 POST /v1/login          {email, password} -> {token, user}
 POST /v1/password/forgot {email} -> {ok}            (emails a 6-digit code)
 POST /v1/password/reset  {email, code, password} -> {token, user}
@@ -23,7 +25,9 @@ Settings (environment variables):
   APP_SECRET     signs login tokens; a long random value (required on a public server, or every
                  restart logs everyone out)
   DATABASE_URL   the accounts database (Postgres on the host); unset = SQLite file DATA_DIR/accounts.db
-  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM   for password reset emails (mailer.py)
+  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM   for sign-up and password reset codes (mailer.py)
+  SIGNUP_EMAIL_CODE  1 = sign-up needs the 6-digit code emailed to the driver; unset/0 = for now,
+                 the account is made right after the details are entered (no email is sent)
   WEB_ORIGINS    web addresses of the frontend allowed to call the API, comma-separated
                  (e.g. https://routes-app.example.com); unset = any address may call it.
                  Safe either way: the login is a token in a header, not a cookie.
@@ -47,6 +51,9 @@ import accounts as A
 import mailer
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
+# Email confirmation at sign-up.  Off for now: the code step is skipped but kept, turn it back on
+# with SIGNUP_EMAIL_CODE=1.
+SIGNUP_EMAIL_CODE = os.environ.get("SIGNUP_EMAIL_CODE", "0").strip() == "1"
 app = FastAPI(title="Permit route service")
 # The web frontend is hosted at another address, so browsers need permission (CORS) to call
 # this API.  The Android / iOS apps do not need it.
@@ -97,12 +104,16 @@ def _session(user):
     return {"token": _accounts().make_token(user), "user": A.Accounts.public(user)}
 
 
-class SignupRequest(BaseModel):
+class SignupCodeRequest(BaseModel):
     email: str
     password: str
+    phone: str = ""
     name: str = ""
     company: str = ""
-    phone: str = ""
+
+
+class SignupRequest(SignupCodeRequest):
+    code: str = ""
 
 
 class LoginRequest(BaseModel):
@@ -135,11 +146,39 @@ class ResetRequest(BaseModel):
     password: str
 
 
+@app.post("/v1/signup/code")
+def signup_code(req: SignupCodeRequest):
+    """Step 1 of sign-up: checks the details and emails a 6-digit code to the driver.  No account yet.
+    With SIGNUP_EMAIL_CODE off, only checks the details and answers verify=false: the app then
+    calls /v1/signup without a code."""
+    if not SIGNUP_EMAIL_CODE:
+        try:
+            email, _, _ = _accounts()._check_signup(req.email, req.password, req.phone,
+                                                    {"name": req.name, "company": req.company})
+        except A.AccountError as e:
+            _fail(e)
+        return {"ok": True, "email": email, "minutes": 0, "verify": False}
+    try:
+        email, code = _accounts().start_signup(req.email, req.password, req.phone, name=req.name, company=req.company)
+    except A.AccountError as e:
+        _fail(e)
+    subject, text = mailer.signup_code_email(code, A.SIGNUP_CODE_MINUTES)
+    try:
+        app.state.send_mail(email, subject, text)
+    except mailer.MailError:
+        _accounts().drop_signup_code(email)   # nothing was sent, so asking again right away is fine
+        raise HTTPException(503, "The email could not be sent right now. Try again in a few minutes.") from None
+    return {"ok": True, "email": email, "minutes": A.SIGNUP_CODE_MINUTES, "verify": True}
+
+
 @app.post("/v1/signup")
 def signup(req: SignupRequest):
+    """Step 2 of sign-up: the same details plus the emailed code; makes the account and logs in."""
     try:
-        user = _accounts().signup(req.email, req.password, name=req.name, company=req.company, phone=req.phone)
+        user = _accounts().signup(req.email, req.password, req.phone, req.code, verify=SIGNUP_EMAIL_CODE,
+                                  name=req.name, company=req.company)
     except A.AccountError as e:
+        time.sleep(1)      # slows down guessing
         _fail(e)
     return _session(user)
 
@@ -281,6 +320,10 @@ def route(req: RouteRequest):
             return (place["lat"], place["lon"]), None
         text, label = place.get("text") or "", "start" if which == "origin" else "end"
         nb = G.state_line(text, leg["state"])
+        if not nb and RB.parse_junction(text, leg["state"]):
+            # 'FM0423, 1.0mi S of FM0423 & US0380' (TX): found at the junction in the map data by
+            # build_trip (its notes say so if it cannot be found there)
+            return None, None
         if nb:   # the permit road's closest point to the neighbouring state = where it crosses the line
             notes.append(f"Trip {label} placed where the permit road reaches the {nb} state line ('{text}'). Check it on the map.")
             return G.STATE_CENTER[nb], float("inf")
@@ -313,7 +356,9 @@ def route(req: RouteRequest):
     start, s_snap = ll(req.start, legs[0], "origin")
     end, e_snap = ll(req.end, legs[-1], "destination")
     try:
-        gj, warnings = RB.build_trip(legs, start, end, fetch=fetch, start_snap_m=s_snap, end_snap_m=e_snap)
+        gj, warnings = RB.build_trip(legs, start, end, fetch=fetch, start_snap_m=s_snap, end_snap_m=e_snap,
+                                     start_text=_junction_text(legs[0], "origin"),
+                                     end_text=_junction_text(legs[-1], "destination"))
         return {"geojson": gj, "warnings": gaps + notes + warnings, "needs_review": bool(gaps + notes + warnings)}
     except (RB.NoPath, RB.MapDataError) as e:
         whole_error = e
@@ -331,7 +376,9 @@ def route(req: RouteRequest):
         s, ss = ll(req.start if i == 0 else None, leg, "origin", leg_notes)
         e, es = ll(req.end if i == len(legs) - 1 else None, leg, "destination", leg_notes)
         try:
-            g1, w1 = RB.build_trip([leg], s, e, fetch=fetch, start_snap_m=ss, end_snap_m=es)
+            g1, w1 = RB.build_trip([leg], s, e, fetch=fetch, start_snap_m=ss, end_snap_m=es,
+                                   start_text=_junction_text(leg, "origin") if i == 0 else None,
+                                   end_text=_junction_text(leg, "destination") if i == len(legs) - 1 else None)
         except Exception as ex:  # noqa: BLE001
             failed.append(st)
             if isinstance(ex, RB.NoPath):
@@ -354,6 +401,13 @@ def route(req: RouteRequest):
                     if failed else "Drawn state by state (the states could not be joined into one route).")
     return {"geojson": {"type": "FeatureCollection", "features": features},
             "warnings": gaps + warnings, "needs_review": True, "failed_states": failed, "breaks": breaks}
+
+
+def _junction_text(leg, which):
+    """The permit's start / end text when it is a TX-style junction address, else None."""
+    p = leg.get(which) or {}
+    t = p.get("text") or ""
+    return t if p.get("lat") is None and RB.parse_junction(t, leg["state"]) else None
 
 
 def _step_refs(legs, refs):

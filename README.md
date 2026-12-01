@@ -11,7 +11,7 @@ The app people use is in `../frontend` and only needs this server's address.
    - Mac: `python3 -m venv venv`, then `source venv/bin/activate`, then `pip install -r requirements.txt`
 3. Start: `python -m uvicorn app:app --port 8000 --reload` (Ctrl+C stops it).
    Check: http://localhost:8000/health shows `{"ok":true,"accounts":true}`.
-   Driver accounts are kept in `accounts.db` in this folder. Password reset emails are written to this
+   Driver accounts are kept in `accounts.db` in this folder. Sign-up and password reset emails (with their codes) are written to this
    window instead of being sent (no `SMTP_HOST` set).
 
 ## Put it online
@@ -23,12 +23,13 @@ Google Cloud Run, a VPS) with this folder as the root, HTTPS on, and these setti
 |---|---|
 | `APP_SECRET` | signs logins; a long random text: `python -c "import secrets;print(secrets.token_hex(32))"`. **Required on a public server** (without it, every restart logs all drivers out) |
 | `DATABASE_URL` | the driver accounts database, e.g. Render Postgres's *Internal Database URL*. **Required on a host without a persistent disk** (otherwise accounts are lost on restart) |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_FROM` | an email provider's SMTP login, for password reset codes (see `mailer.py`) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_FROM` | an email provider's SMTP login, for the sign-up and password reset codes (see `mailer.py`). **Required for sign-up on a public server** |
 | `WEB_ORIGINS` | optional: only these web addresses of the frontend may call the server, e.g. `https://routes-app.example.com` (comma-separated). Unset = any address (the login still protects it) |
 | `OVERPASS_ENDPOINTS` | optional: your own / paid map-data server, e.g. `https://…/api/interpreter` (free public ones are used otherwise) |
 | `OVERPASS_HEADER` | optional: key header for that server, e.g. `Authorization: Bearer <key>` |
 | `ANTHROPIC_API_KEY` | optional: paid reader for permits from new states (see below) |
 | `OLLAMA_URL`, `OLLAMA_MODEL` | optional: a free local AI reader for new states, if you run Ollama somewhere the server can reach |
+| `ROUTE_SEARCH_MAX_LABELS` | optional: memory cap for drawing one trip, default `1500000` (about 420 MB at most). A 7-state trip needs about 1.15 million. On a 512 MB host use `800000`: very long trips are then drawn without the permit-miles check, or state by state |
 | `OVERPASS_CACHE_DIR` | where downloaded road data is kept (the Dockerfile uses `/data/overpass_cache`; give the host a persistent disk at `/data`) |
 
 ## Permits from new states

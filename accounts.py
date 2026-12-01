@@ -6,6 +6,14 @@ on this computer when it is not set (DATA_DIR/accounts.db, default: this folder)
 Passwords are stored as scrypt hashes, never as text.  Login tokens are signed with APP_SECRET and
 carry the account's token version: changing or resetting the password, or deleting the account,
 ends every login made before it.
+
+Sign-up is two steps: start_signup makes a 6-digit code that is emailed to the driver, and signup
+creates the account only with that code, so every account has an email address that was proven to work.
+A phone number (US / Canada) is also required.
+
+The free month is given once per email and once per phone number: a one-way hash of each email and number
+that has had it is kept, also after the account is deleted, so signing up again with the same email or the
+same phone does not start a new one.
 """
 import hashlib
 import hmac
@@ -16,7 +24,7 @@ import secrets
 import time
 
 from sqlalchemy import (Column, Float, Integer, MetaData, String, Table, create_engine, delete, insert,
-                        select, update)
+                        inspect, select, update)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
@@ -25,6 +33,9 @@ TOKEN_DAYS = 30          # a login lasts this long on a device, then the driver 
 RESET_MINUTES = 15       # a password reset code works this long
 RESET_TRIES = 5          # wrong codes allowed before the code stops working
 RESET_RESEND_SECONDS = 60
+SIGNUP_CODE_MINUTES = 10  # an emailed sign-up code works this long
+SIGNUP_TRIES = 5          # wrong sign-up codes allowed before a new code is needed
+SIGNUP_RESEND_SECONDS = 60
 MIN_PASSWORD = 8
 DAY = 86400.0
 
@@ -52,6 +63,21 @@ reset_codes = Table(
     Column("created", Float, nullable=False),
     Column("expires", Float, nullable=False),
     Column("tries", Integer, nullable=False, default=0),
+)
+# Sign-up codes emailed to a new driver, waiting to be entered (one per email).
+signup_codes = Table(
+    "signup_codes", meta,
+    Column("email", String(254), primary_key=True),
+    Column("code_hash", String(128), nullable=False),
+    Column("created", Float, nullable=False),
+    Column("expires", Float, nullable=False),
+    Column("tries", Integer, nullable=False, default=0),
+)
+# Emails and phone numbers that have had the free month, as one-way hashes (not kept as text after deletion).
+trials_used = Table(
+    "trials_used", meta,
+    Column("email_hash", String(64), primary_key=True),
+    Column("first", Float, nullable=False),
 )
 
 
@@ -91,6 +117,28 @@ def clean_email(email):
     if len(e) > 254 or not _EMAIL.match(e):
         raise AccountError(422, "Enter a valid email address.")
     return e
+
+
+def trial_key(email):
+    """One-way hash of a cleaned email (or +1 phone number), for remembering that it has had the free month. Fixed (not APP_SECRET),
+    so it stays the same when the secret changes."""
+    return hashlib.sha256(("permit-route-trial:" + email).encode()).hexdigest()
+
+
+def clean_phone(phone):
+    """A US / Canadian phone number as +1XXXXXXXXXX.  Spaces, dashes, dots, brackets and a leading +1 / 1
+    are fine.  Other countries are refused (the code is sent by text, and texts abroad cost much more)."""
+    digits = re.sub(r"[\s\-.()]", "", phone or "")
+    if digits.startswith("+"):
+        digits = digits[1:]
+        if not digits.startswith("1"):
+            raise AccountError(422, "Only US and Canadian phone numbers can be used.")
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    # North American numbers: area code and exchange do not start with 0 or 1
+    if not re.fullmatch(r"[2-9]\d{2}[2-9]\d{6}", digits):
+        raise AccountError(422, "Enter a valid US or Canadian phone number, e.g. (555) 234-5678.")
+    return "+1" + digits
 
 
 def check_new_password(pw):
@@ -138,6 +186,13 @@ class Accounts:
         else:
             kw["pool_pre_ping"] = True                         # hosted databases drop idle connections
         self.engine = create_engine(url, **kw)
+        # Older databases have signup_codes keyed by phone (SMS codes).  It holds only short-lived
+        # codes, so a table without the email column is dropped and made again below.
+        if "signup_codes" in inspect(self.engine).get_table_names():
+            cols = {col["name"] for col in inspect(self.engine).get_columns("signup_codes")}
+            if "email" not in cols:
+                signup_codes.drop(self.engine)
+                _log.warning("signup_codes had the old layout (by phone); it was made again by email.")
         meta.create_all(self.engine)
         if secret is None:
             secret = os.environ.get("APP_SECRET")
@@ -197,19 +252,82 @@ class Accounts:
         }
 
     # ---- sign-up and login ---------------------------------------------------------------
-    def signup(self, email, password, **profile):
+    def _check_signup(self, email, password, phone, profile):
+        """The cleaned (email, phone, profile fields), or AccountError for anything the driver must fix."""
         email = clean_email(email)
         check_new_password(password)
-        fields = clean_profile(profile)
+        fields = clean_profile({k: v for k, v in profile.items() if k != "phone"})
+        phone = clean_phone(phone)
+        if self._by_email(email):
+            raise AccountError(409, "An account with this email already exists. Log in instead.")
+        return email, phone, fields
+
+    def _signup_code_hash(self, phone, email, code):
+        return self._sign(f"signup.{phone}.{email}.{code}")   # the code works only for this phone + email
+
+    def start_signup(self, email, password, phone, **profile):
+        """Step 1: checks the sign-up details and makes a 6-digit code to email to the driver:
+        (email, code), email cleaned.  No account is made yet."""
+        email, phone, _ = self._check_signup(email, password, phone, profile)
         now = time.time()
-        row = {"email": email, "pw_hash": hash_password(password), "name": "", "company": "", "phone": "",
-               **fields, "created": now, "plan": "trial", "access_until": now + TRIAL_DAYS * DAY, "token_ver": 0}
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        with self.engine.begin() as c:
+            old = c.execute(select(signup_codes).where(signup_codes.c.email == email)).mappings().first()
+            if old and now - old["created"] < SIGNUP_RESEND_SECONDS:
+                wait = int(SIGNUP_RESEND_SECONDS - (now - old["created"])) + 1
+                raise AccountError(429, f"A code was just sent to this email. Wait {wait} seconds to ask for a new one.")
+            c.execute(delete(signup_codes).where(signup_codes.c.email == email))
+            c.execute(insert(signup_codes).values(email=email, code_hash=self._signup_code_hash(phone, email, code),
+                                                  created=now, expires=now + SIGNUP_CODE_MINUTES * 60, tries=0))
+        return email, code
+
+    def drop_signup_code(self, email):
+        """The email with the code could not be sent: forget the code, so a new one can be asked for now."""
+        with self.engine.begin() as c:
+            c.execute(delete(signup_codes).where(signup_codes.c.email == clean_email(email)))
+
+    def signup(self, email, password, phone, code, verify=True, **profile):
+        """Step 2: the code from the email; makes the account.  The free month is given only when
+        neither the email nor the phone number has had one before.
+        verify=False skips the code check (email confirmation turned off, see SIGNUP_EMAIL_CODE in app.py)."""
+        email, phone, fields = self._check_signup(email, password, phone, profile)
+        bad = AccountError(400, "The code is wrong or has expired. Ask for a new code.")
+        code = "".join((code or "").split())
+        now = time.time()
+        wrong = False
         try:
             with self.engine.begin() as c:
-                uid = c.execute(insert(users).values(**row)).inserted_primary_key[0]
-        except IntegrityError:
+                row = c.execute(select(signup_codes).where(signup_codes.c.email == email)).mappings().first()
+                if verify and (not row or row["expires"] < now or row["tries"] >= SIGNUP_TRIES):
+                    raise bad
+                if verify and not hmac.compare_digest(row["code_hash"], self._signup_code_hash(phone, email, code)):
+                    # count the wrong try; raising here would roll the count back
+                    c.execute(update(signup_codes).where(signup_codes.c.email == email)
+                              .values(tries=signup_codes.c.tries + 1))
+                    wrong = True
+                else:
+                    had = self._had_trial(c, email) or self._had_trial(c, phone)
+                    user = {"email": email, "pw_hash": hash_password(password), "name": "", "company": "",
+                            **fields, "phone": phone, "created": now, "plan": "trial",
+                            "access_until": now if had else now + TRIAL_DAYS * DAY, "token_ver": 0}
+                    uid = c.execute(insert(users).values(**user)).inserted_primary_key[0]
+                    self._mark_trial(c, email, now)
+                    self._mark_trial(c, phone, now)
+                    c.execute(delete(signup_codes).where(signup_codes.c.email == email))
+        except IntegrityError:   # the same email signed up a moment ago
             raise AccountError(409, "An account with this email already exists. Log in instead.") from None
+        if wrong:
+            raise bad
         return self.get(uid)
+
+    @staticmethod
+    def _had_trial(c, email_or_phone):
+        return c.execute(select(trials_used.c.email_hash)
+                         .where(trials_used.c.email_hash == trial_key(email_or_phone))).first() is not None
+
+    def _mark_trial(self, c, email_or_phone, now):
+        if not self._had_trial(c, email_or_phone):
+            c.execute(insert(trials_used).values(email_hash=trial_key(email_or_phone), first=now))
 
     def login(self, email, password):
         try:
@@ -249,6 +367,7 @@ class Accounts:
         if not user or not check_password(password or "", user["pw_hash"]):
             raise AccountError(403, "The password is wrong.")
         with self.engine.begin() as c:
+            self._mark_trial(c, user["email"], user["created"])   # also accounts made before trials_used existed
             c.execute(delete(reset_codes).where(reset_codes.c.user_id == uid))
             c.execute(delete(users).where(users.c.id == uid))
 
