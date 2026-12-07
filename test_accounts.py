@@ -221,7 +221,7 @@ _, code2 = accts2.start_signup("old@example.com", "longenough", "555-234-5555")
 check("older account: delete records the email",
       not A.Accounts.has_access(accts2.signup("old@example.com", "longenough", "555-234-5555", code2)))
 
-# email confirmation turned off (SIGNUP_EMAIL_CODE unset): the account is made from the details alone
+# email confirmation turned off (the default): the account is made from the details alone
 APP.SIGNUP_EMAIL_CODE = False
 sent = len(codes)
 NOCODE = {"email": "nocode@example.com", "password": "longenough", "phone": "555-234-7777", "name": "No Code"}

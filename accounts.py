@@ -1,4 +1,4 @@
-"""Driver accounts: sign-up, login, profile, password reset, and access (the free month; paid plans later).
+"""Driver accounts: sign-up, login, profile, password reset, and access (the free month; paid plans: billing.py).
 
 Storage: DATABASE_URL (Postgres on the host, e.g. Render's "Internal Database URL"), or a SQLite file
 on this computer when it is not set (DATA_DIR/accounts.db, default: this folder).
@@ -24,7 +24,7 @@ import secrets
 import time
 
 from sqlalchemy import (Column, Float, Integer, MetaData, String, Table, create_engine, delete, insert,
-                        inspect, select, update)
+                        inspect, select, text, update)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
@@ -52,10 +52,16 @@ users = Table(
     Column("company", String(100), nullable=False, default=""),
     Column("phone", String(40), nullable=False, default=""),
     Column("created", Float, nullable=False),
-    Column("plan", String(20), nullable=False, default="trial"),   # trial | monthly | yearly (payments: week 2)
+    Column("plan", String(20), nullable=False, default="trial"),   # trial | monthly | yearly
     Column("access_until", Float, nullable=False),                  # map + permits work until this time
     Column("token_ver", Integer, nullable=False, default=0),
+    # payments (billing.py): set only from Stripe's webhook
+    Column("stripe_customer", String(64), nullable=True),           # cus_...
+    Column("stripe_sub", String(64), nullable=True),                # sub_... while a subscription runs
+    Column("sub_renews", Integer, nullable=True),                   # 1 renews, 0 cancelled (ends at the period end)
 )
+# Columns added after the first release: added to an existing users table on start.
+_NEW_USER_COLUMNS = {"stripe_customer": "VARCHAR(64)", "stripe_sub": "VARCHAR(64)", "sub_renews": "INTEGER"}
 reset_codes = Table(
     "reset_codes", meta,
     Column("user_id", Integer, primary_key=True),
@@ -194,6 +200,12 @@ class Accounts:
                 signup_codes.drop(self.engine)
                 _log.warning("signup_codes had the old layout (by phone); it was made again by email.")
         meta.create_all(self.engine)
+        have = {col["name"] for col in inspect(self.engine).get_columns("users")}
+        with self.engine.begin() as c:
+            for name, sql_type in _NEW_USER_COLUMNS.items():
+                if name not in have:
+                    c.execute(text(f"ALTER TABLE users ADD COLUMN {name} {sql_type}"))
+                    _log.warning("users: added the column %s.", name)
         if secret is None:
             secret = os.environ.get("APP_SECRET")
             if not secret:
@@ -248,6 +260,8 @@ class Accounts:
                 "plan": user["plan"],
                 "until": user["access_until"],
                 "days_left": max(0, int(-(-left // DAY))),   # whole days, rounded up
+                "subscribed": bool(user.get("stripe_sub")),  # a Stripe subscription is running
+                "renews": bool(user.get("stripe_sub")) and user.get("sub_renews") != 0,
             },
         }
 
@@ -362,20 +376,41 @@ class Accounts:
             self._set_password(c, uid, new)
         return self.get(uid)
 
-    def delete(self, uid, password):
+    def delete(self, uid, password, before=None):
+        """before(user): called after the password check, before anything is deleted (stops the
+        subscription); an exception from it keeps the account."""
         user = self.get(uid)
         if not user or not check_password(password or "", user["pw_hash"]):
             raise AccountError(403, "The password is wrong.")
+        if before:
+            before(user)
         with self.engine.begin() as c:
             self._mark_trial(c, user["email"], user["created"])   # also accounts made before trials_used existed
             c.execute(delete(reset_codes).where(reset_codes.c.user_id == uid))
             c.execute(delete(users).where(users.c.id == uid))
 
     def set_access(self, uid, plan, until):
-        """For payments (week 2) and for support: give an account access until a time."""
+        """For payments (billing.py) and for support: give an account access until a time."""
         with self.engine.begin() as c:
             c.execute(update(users).where(users.c.id == uid).values(plan=plan, access_until=until))
         return self.get(uid)
+
+    _BILLING = ("stripe_customer", "stripe_sub", "sub_renews")
+
+    def set_billing(self, uid, **fields):
+        """The account's Stripe customer / subscription (billing.py)."""
+        fields = {k: v for k, v in fields.items() if k in self._BILLING}
+        if fields:
+            with self.engine.begin() as c:
+                c.execute(update(users).where(users.c.id == uid).values(**fields))
+        return self.get(uid)
+
+    def by_stripe_customer(self, customer):
+        if not customer:
+            return None
+        with self.engine.connect() as c:
+            row = c.execute(select(users).where(users.c.stripe_customer == customer)).mappings().first()
+        return dict(row) if row else None
 
     # ---- forgotten password -----------------------------------------------------------
     def _code_hash(self, uid, code):

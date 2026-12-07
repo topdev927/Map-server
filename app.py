@@ -14,7 +14,13 @@ Logged in ("Authorization: Bearer <token>"):
 GET  /v1/me             -> {user}         (profile + access: active, plan, until, days_left)
 PATCH /v1/me            {name?, company?, phone?} -> {user}
 POST /v1/me/password    {current, new} -> {token, user}   (other devices are logged out)
-POST /v1/me/delete      {password} -> {ok}
+POST /v1/me/delete      {password} -> {ok}     (a running subscription is cancelled first)
+Payments (billing.py, Stripe):
+GET  /v1/billing/plans  -> {available, plans: [{plan, amount, currency, interval}]}   (no login needed)
+POST /v1/billing/checkout {plan, return_to?} -> {url}   (logged in: the Stripe page to pay on)
+POST /v1/billing/portal   {return_to?} -> {url}         (logged in: Stripe's "manage subscription" page)
+POST /v1/billing/webhook  Stripe's events: the ONLY place that gives or ends paid access
+GET  /v1/billing/done     the page Stripe returns to on a phone: "back to the app"
 Logged in AND access (free month or paid; otherwise 402):
 POST /v1/extract        multipart PDF  -> {leg, problems, needs_review}
 POST /v1/order          {legs} -> {legs, confident}
@@ -25,12 +31,18 @@ Settings (environment variables):
   APP_SECRET     signs login tokens; a long random value (required on a public server, or every
                  restart logs everyone out)
   DATABASE_URL   the accounts database (Postgres on the host); unset = SQLite file DATA_DIR/accounts.db
-  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM   for sign-up and password reset codes (mailer.py)
-  SIGNUP_EMAIL_CODE  1 = sign-up needs the 6-digit code emailed to the driver; unset/0 = for now,
-                 the account is made right after the details are entered (no email is sent)
+  SES_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, MAIL_FROM   Amazon SES, for sign-up and
+                 password reset codes (mailer.py); or SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD
+  SIGNUP_EMAIL_CODE  1 = sign-up needs the 6-digit code emailed to the driver; unset/0 = the
+                 account is made right after the details are entered (no email is sent)
   WEB_ORIGINS    web addresses of the frontend allowed to call the API, comma-separated
                  (e.g. https://routes-app.example.com); unset = any address may call it.
                  Safe either way: the login is a token in a header, not a cookie.
+                 Also the only web addresses Stripe may send a driver back to after paying.
+  PUBLIC_URL     this server's own public address (e.g. https://map-server-251z.onrender.com), for
+                 Stripe's return page; unset = the address the request came in on
+  STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_MONTHLY, STRIPE_PRICE_YEARLY, STRIPE_TAX
+                 payments, see billing.py
 """
 import json
 import logging
@@ -39,10 +51,12 @@ import io
 import time
 import traceback
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
+import billing as B
 import extract_route as X
 import geocode as G
 import reader
@@ -51,7 +65,7 @@ import accounts as A
 import mailer
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
-# Email confirmation at sign-up.  Off for now: the code step is skipped but kept, turn it back on
+# Email confirmation at sign-up.  Off by default: the code step is skipped but kept, turn it on
 # with SIGNUP_EMAIL_CODE=1.
 SIGNUP_EMAIL_CODE = os.environ.get("SIGNUP_EMAIL_CODE", "0").strip() == "1"
 app = FastAPI(title="Permit route service")
@@ -220,11 +234,128 @@ def change_password(req: PasswordRequest, user=Depends(current_user)):
 @app.post("/v1/me/delete")
 def delete_me(req: DeleteRequest, user=Depends(current_user)):
     try:
-        _accounts().delete(user["id"], req.password)
+        _accounts().delete(user["id"], req.password,
+                           before=lambda u: B.cancel_for_delete(app.state.stripe, u))
     except A.AccountError as e:
         time.sleep(1)
         _fail(e)
+    except B.BillingError as e:
+        raise HTTPException(e.status, e.message) from None
     return {"ok": True}
+
+
+# ---- payments (billing.py) ----------------------------------------------------------------
+app.state.stripe = B.client_from_env()   # None = payments not set up; swappable for tests
+APP_SCHEME = "permitroute"               # the app's own link (AndroidManifest.xml, Info.plist)
+
+
+class CheckoutRequest(BaseModel):
+    plan: str
+    return_to: str | None = None   # web app: the page to come back to; phones: leave out
+
+
+class PortalRequest(BaseModel):
+    return_to: str | None = None
+
+
+def _web_return(return_to):
+    """return_to when it is one of our own web addresses (WEB_ORIGINS, or localhost while
+    developing), else None: Stripe must never send a driver to someone else's site."""
+    if not return_to:
+        return None
+    from urllib.parse import urlsplit
+    u = urlsplit(return_to)
+    if u.scheme not in ("http", "https") or not u.netloc:
+        return None
+    origin = f"{u.scheme}://{u.netloc}".lower()
+    local = u.hostname in ("localhost", "127.0.0.1")
+    return return_to if origin in [o.lower() for o in _ORIGINS] or local else None
+
+
+def _done_url(request: Request, result):
+    base = os.environ.get("PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    return f"{base}/v1/billing/done?result={result}"
+
+
+def _with_query(url, **q):
+    from urllib.parse import urlencode
+    return url + ("&" if "?" in url else "?") + urlencode(q)
+
+
+@app.get("/v1/billing/plans")
+def billing_plans():
+    try:
+        plans = B.plans(app.state.stripe)
+    except B.BillingError as e:
+        raise HTTPException(e.status, e.message) from None
+    return {"available": bool(plans), "plans": plans}
+
+
+@app.post("/v1/billing/checkout")
+def billing_checkout(req: CheckoutRequest, request: Request, user=Depends(current_user)):
+    web = _web_return(req.return_to)
+    ok = _with_query(web, billing="paid") if web else _done_url(request, "paid")
+    back = _with_query(web, billing="canceled") if web else _done_url(request, "canceled")
+    try:
+        url = B.checkout(_accounts(), app.state.stripe, user, req.plan, ok, back)
+    except B.BillingError as e:
+        raise HTTPException(e.status, e.message) from None
+    return {"url": url}
+
+
+@app.post("/v1/billing/portal")
+def billing_portal(req: PortalRequest, request: Request, user=Depends(current_user)):
+    web = _web_return(req.return_to)
+    try:
+        url = B.portal(app.state.stripe, user, web or _done_url(request, "managed"))
+    except B.BillingError as e:
+        raise HTTPException(e.status, e.message) from None
+    return {"url": url}
+
+
+@app.post("/v1/billing/webhook")
+async def billing_webhook(request: Request):
+    payload = await request.body()
+    try:
+        event = B.verify_signature(payload, request.headers.get("stripe-signature", ""),
+                                   os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip())
+    except B.BillingError as e:
+        raise HTTPException(e.status, e.message) from None
+    if app.state.stripe is None:
+        raise HTTPException(503, "Payments are not set up on the server.")   # Stripe sends it again later
+    try:
+        note = B.handle_event(_accounts(), app.state.stripe, event)
+    except B.BillingError as e:   # Stripe could not be asked: answer an error, Stripe sends the event again
+        raise HTTPException(e.status, e.message) from None
+    _log.info("Stripe %s %s: %s", event.get("type"), event.get("id"), note)
+    return {"ok": True, "result": note}
+
+
+_DONE_TEXT = {
+    "paid": ("Thank you!", "Your payment went through. Go back to the Permit Route app: "
+                           "your plan shows there within a few seconds."),
+    "canceled": ("No payment was made", "You can choose a plan again any time on the Payment page of the app."),
+    "managed": ("All set", "Go back to the Permit Route app to see your plan."),
+}
+
+
+@app.get("/v1/billing/done", response_class=HTMLResponse)
+def billing_done(result: str = "paid"):
+    title, line = _DONE_TEXT.get(result, _DONE_TEXT["managed"])
+    link = f"{APP_SCHEME}://billing"
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Permit Route</title>
+<style>
+ body{{font-family:-apple-system,system-ui,Segoe UI,Roboto,sans-serif;margin:0;min-height:100vh;display:flex;
+ align-items:center;justify-content:center;background:#f6f7f9;color:#14181f}}
+ main{{max-width:380px;padding:32px 24px;text-align:center}}
+ h1{{font-size:22px;margin:0 0 10px}} p{{font-size:15px;line-height:1.5;color:#5b6472;margin:0 0 24px}}
+ a{{display:block;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;padding:14px;border-radius:10px}}
+</style></head>
+<body><main><h1>{title}</h1><p>{line}</p><a href="{link}">Back to the Permit Route app</a></main>
+<script>setTimeout(function(){{location.href="{link}";}},600);</script>
+</body></html>"""
 
 
 @app.post("/v1/password/forgot")
