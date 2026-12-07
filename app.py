@@ -21,6 +21,7 @@ POST /v1/billing/checkout {plan, return_to?} -> {url}   (logged in: the Stripe p
 POST /v1/billing/portal   {return_to?} -> {url}         (logged in: Stripe's "manage subscription" page)
 POST /v1/billing/webhook  Stripe's events: the ONLY place that gives or ends paid access
 GET  /v1/billing/done     the page Stripe returns to on a phone: "back to the app"
+GET  /terms, /privacy    the Terms of Service and Privacy Policy pages (legal.py)
 Logged in AND access (free month or paid; otherwise 402):
 POST /v1/extract        multipart PDF  -> {leg, problems, needs_review}
 POST /v1/order          {legs} -> {legs, confident}
@@ -43,6 +44,8 @@ Settings (environment variables):
                  Stripe's return page; unset = the address the request came in on
   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_MONTHLY, STRIPE_PRICE_YEARLY, STRIPE_TAX
                  payments, see billing.py
+  LEGAL_NAME, CONTACT_EMAIL, LEGAL_STATE
+                 business details shown on /terms and /privacy, see legal.py
 """
 import json
 import logging
@@ -59,6 +62,7 @@ from pydantic import BaseModel
 import billing as B
 import extract_route as X
 import geocode as G
+import legal
 import reader
 import route_builder as RB
 import accounts as A
@@ -356,6 +360,16 @@ def billing_done(result: str = "paid"):
 <body><main><h1>{title}</h1><p>{line}</p><a href="{link}">Back to the Permit Route app</a></main>
 <script>setTimeout(function(){{location.href="{link}";}},600);</script>
 </body></html>"""
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def terms_page():
+    return legal.terms_html()
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_page():
+    return legal.privacy_html()
 
 
 @app.post("/v1/password/forgot")

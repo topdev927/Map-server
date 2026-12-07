@@ -30,6 +30,7 @@ Google Cloud Run, a VPS) with this folder as the root, HTTPS on, and these setti
 | `PUBLIC_URL` | this server's public address, e.g. `https://map-server-251z.onrender.com`: the page Stripe returns drivers to after paying on a phone. Set it on a host behind a proxy |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_YEARLY` | **payments**, see [Payments (Stripe)](#payments-stripe). Unset = the Payment page says the plans cannot be loaded |
 | `STRIPE_TAX` | optional: `1` lets Stripe Tax add US sales tax at checkout (turn Stripe Tax on in the dashboard first) |
+| `LEGAL_NAME`, `CONTACT_EMAIL`, `LEGAL_STATE` | your business name, support email and US state, shown on the Terms of Service (`/terms`) and Privacy Policy (`/privacy`) pages. Set before launch: Stripe, the App Store and Google Play link to these pages |
 | `OVERPASS_ENDPOINTS` | optional: your own / paid map-data server, e.g. `https://…/api/interpreter` (free public ones are used otherwise) |
 | `OVERPASS_HEADER` | optional: key header for that server, e.g. `Authorization: Bearer <key>` |
 | `ANTHROPIC_API_KEY` | optional: paid reader for permits from new states (see below) |
