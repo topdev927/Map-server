@@ -3,7 +3,7 @@
 Stripe's customer portal, the App Store and Google Play all need a public link to both.
 The business details come from settings, so they can be filled in without changing code:
   LEGAL_NAME     who runs the service (person or company), e.g. "Acme Trucking Tools LLC";
-                 unset = "Permit Route"
+                 unset = the app name (APP_NAME below)
   CONTACT_EMAIL  where drivers write with questions, privacy requests and refund questions
   LEGAL_STATE    the US state whose law applies to the terms, e.g. "Texas"
 
@@ -13,11 +13,12 @@ or sends data to a new service, update the Privacy Policy and its date.
 import html
 import os
 
-UPDATED = "December 7, 2026"
+APP_NAME = "Wideload"
+UPDATED = "December 11, 2026"
 
 
 def _details():
-    name = os.environ.get("LEGAL_NAME", "").strip() or "Permit Route"
+    name = os.environ.get("LEGAL_NAME", "").strip() or APP_NAME
     email = os.environ.get("CONTACT_EMAIL", "").strip()
     state = os.environ.get("LEGAL_STATE", "").strip()
     return name, email, state
@@ -33,7 +34,7 @@ def _contact(email):
 def _page(title, body):
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} - Permit Route</title>
+<title>{title} - {APP_NAME}</title>
 <style>
  body{{font-family:-apple-system,system-ui,Segoe UI,Roboto,sans-serif;margin:0;background:#f6f7f9;color:#14181f}}
  main{{max-width:720px;margin:0 auto;padding:32px 20px 64px;line-height:1.6;font-size:16px}}
@@ -55,12 +56,12 @@ def terms_html():
 <h1>Terms of Service</h1>
 <p class="date">Last updated: {UPDATED}</p>
 
-<p>These terms are an agreement between you and {who} ("we", "us"), which runs the Permit Route
+<p>These terms are an agreement between you and {who} ("we", "us"), which runs the {APP_NAME}
 app and website (the "Service"). By creating an account or using the Service you agree to them.
 If you do not agree, do not use the Service.</p>
 
 <h2>1. What the Service does</h2>
-<p>Permit Route reads oversize/overweight permits that you upload and draws the permitted route on
+<p>{APP_NAME} reads oversize/overweight permits that you upload and draws the permitted route on
 a map, with alerts while you drive. It is a planning and navigation <strong>aid</strong>.</p>
 
 <h2>2. You remain responsible for your trip</h2>
@@ -151,7 +152,7 @@ def privacy_html():
 <h1>Privacy Policy</h1>
 <p class="date">Last updated: {UPDATED}</p>
 
-<p>This policy explains what information Permit Route, run by {who} ("we", "us"), collects, why, and
+<p>This policy explains what information {APP_NAME}, run by {who} ("we", "us"), collects, why, and
 the choices you have. We do not sell your personal information, and we do not use it for
 advertising.</p>
 
@@ -187,7 +188,7 @@ settings.</p>
 </ul>
 
 <h2>4. Who we share it with</h2>
-<p>We share information only with services that help us run Permit Route, and only for that purpose:</p>
+<p>We share information only with services that help us run {APP_NAME}, and only for that purpose:</p>
 <ul>
 <li><strong>Stripe</strong>: payments and subscriptions
 (<a href="https://stripe.com/privacy">stripe.com/privacy</a>)</li>
@@ -230,7 +231,7 @@ information. No system is perfectly secure, so please use a strong password that
 anywhere else.</p>
 
 <h2>8. Children</h2>
-<p>Permit Route is for professional drivers and is not meant for anyone under 18. We do not knowingly
+<p>{APP_NAME} is for professional drivers and is not meant for anyone under 18. We do not knowingly
 collect information from children.</p>
 
 <h2>9. Changes</h2>
