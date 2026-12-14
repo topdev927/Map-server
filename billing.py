@@ -203,7 +203,11 @@ def checkout(accounts, stripe, user, plan, success_url, cancel_url, now=None):
         sub_data["trial_end"] = int(user["access_until"])
     params = {"mode": "subscription", "customer": customer, "client_reference_id": user["id"],
               "line_items": [{"price": price, "quantity": 1}], "subscription_data": sub_data,
-              "success_url": success_url, "cancel_url": cancel_url}
+              "success_url": success_url, "cancel_url": cancel_url,
+              # Stripe turns Managed Payments (Stripe as merchant of record, +3.5% fee) on by default for
+              # some accounts, and it then refuses products without a tax code. The owner sells himself
+              # and uses Stripe Tax (STRIPE_TAX) instead, so it is switched off for every checkout.
+              "managed_payments": {"enabled": False}}
     if os.environ.get("STRIPE_TAX", "0").strip() == "1":
         params.update(automatic_tax={"enabled": True}, customer_update={"address": "auto"})
     session = stripe.create_checkout(params)
