@@ -38,13 +38,22 @@ class FakeStripe:
         self.customers.append(params)
         return {"id": f"cus_{len(self.customers)}"}
 
+    gone = {"cus_gone"}   # customers this Stripe account does not know (made with another key)
+
+    def _known(self, customer):
+        if customer in self.gone:
+            raise B.BillingError(502, "The payment service answered with an error.",
+                                 code="resource_missing", param="customer")
+
     def create_checkout(self, params):
         self._check()
+        self._known(params.get("customer"))
         self.checkouts.append(params)
         return {"url": f"https://checkout.stripe.test/{len(self.checkouts)}"}
 
     def create_portal(self, params):
         self._check()
+        self._known(params.get("customer"))
         self.portals.append(params)
         return {"url": "https://billing.stripe.test/portal"}
 
@@ -233,6 +242,21 @@ B._plans_cache["plans"] = None
 check("not set up: no plans", c.get("/v1/billing/plans").json() == {"available": False, "plans": []})
 check("not set up: checkout says so", c.post("/v1/billing/checkout", headers=auth(tok), json={"plan": "monthly"}).status_code == 503)
 APP.app.state.stripe = stripe
+
+# ---- a saved customer Stripe does not know (made with the test key, then the live key was set) ----
+tok4, uid4 = signup("stale@example.com", "+15555550104")
+accts.set_billing(uid4, stripe_customer="cus_gone")
+check("stale customer: portal says there is nothing to manage",
+      c.post("/v1/billing/portal", headers=auth(tok4), json={}).status_code == 409)
+n = len(stripe.customers)
+r = c.post("/v1/billing/checkout", headers=auth(tok4), json={"plan": "monthly"})
+new_cus = accts.get(uid4)["stripe_customer"]
+check("stale customer: checkout makes a new customer and works", r.status_code == 200 and
+      len(stripe.customers) == n + 1 and new_cus not in (None, "cus_gone") and
+      stripe.checkouts[-1]["customer"] == new_cus, r.text)
+check("stale customer: the next checkout reuses the new customer",
+      c.post("/v1/billing/checkout", headers=auth(tok4), json={"plan": "monthly"}).status_code == 200 and
+      len(stripe.customers) == n + 1)
 
 # ---- the page Stripe returns to on a phone ---------------------------------------------------
 r = c.get("/v1/billing/done?result=paid")

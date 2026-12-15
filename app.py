@@ -336,10 +336,10 @@ async def billing_webhook(request: Request):
 
 
 _DONE_TEXT = {
-    "paid": ("Thank you!", "Your payment went through. Go back to the Permit Route app: "
+    "paid": ("Thank you!", "Your payment went through. Go back to the Wideload app: "
                            "your plan shows there within a few seconds."),
     "canceled": ("No payment was made", "You can choose a plan again any time on the Payment page of the app."),
-    "managed": ("All set", "Go back to the Permit Route app to see your plan."),
+    "managed": ("All set", "Go back to the Wideload app to see your plan."),
 }
 
 
@@ -349,7 +349,7 @@ def billing_done(result: str = "paid"):
     link = f"{APP_SCHEME}://billing"
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Permit Route</title>
+<title>Wideload</title>
 <style>
  body{{font-family:-apple-system,system-ui,Segoe UI,Roboto,sans-serif;margin:0;min-height:100vh;display:flex;
  align-items:center;justify-content:center;background:#f6f7f9;color:#14181f}}
@@ -357,7 +357,7 @@ def billing_done(result: str = "paid"):
  h1{{font-size:22px;margin:0 0 10px}} p{{font-size:15px;line-height:1.5;color:#5b6472;margin:0 0 24px}}
  a{{display:block;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;padding:14px;border-radius:10px}}
 </style></head>
-<body><main><h1>{title}</h1><p>{line}</p><a href="{link}">Back to the Permit Route app</a></main>
+<body><main><h1>{title}</h1><p>{line}</p><a href="{link}">Back to the Wideload app</a></main>
 <script>setTimeout(function(){{location.href="{link}";}},600);</script>
 </body></html>"""
 

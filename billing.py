@@ -45,9 +45,16 @@ _log = logging.getLogger("uvicorn.error")
 class BillingError(Exception):
     """A billing request that cannot be done; status = the HTTP status to answer with."""
 
-    def __init__(self, status, message):
+    def __init__(self, status, message, code=None, param=None):
         super().__init__(message)
         self.status, self.message = status, message
+        self.code, self.param = code, param   # Stripe's error code and the parameter it is about
+
+
+def _missing_customer(e):
+    """Stripe does not know the saved customer: it was made with another key (test vs live, or
+    another Stripe account) or deleted in the dashboard."""
+    return e.code == "resource_missing" and e.param == "customer"
 
 
 def prices():
@@ -93,11 +100,13 @@ class Stripe:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             try:
-                msg = json.loads(e.read())["error"]["message"]
+                err = json.loads(e.read())["error"]
             except Exception:  # noqa: BLE001
-                msg = f"HTTP {e.code}"
+                err = {}
+            msg = err.get("message") or f"HTTP {e.code}"
             _log.error("Stripe %s %s failed: %s", method, path, msg)
-            raise BillingError(502, "The payment service answered with an error. Try again in a few minutes.") from None
+            raise BillingError(502, "The payment service answered with an error. Try again in a few minutes.",
+                               code=err.get("code"), param=err.get("param")) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise BillingError(503, "The payment service could not be reached. Try again in a few minutes.") from None
 
@@ -192,11 +201,13 @@ def checkout(accounts, stripe, user, plan, success_url, cancel_url, now=None):
         raise BillingError(503, "Payments are not set up on the server yet.")
     if user.get("stripe_sub") and accounts.has_access(user, now):
         raise BillingError(409, "You already have a subscription. Use \"Manage subscription\" to change or cancel it.")
-    customer = user.get("stripe_customer")
-    if not customer:
-        customer = stripe.create_customer({"email": user["email"], "name": user.get("name") or None,
-                                           "metadata": {"uid": user["id"]}})["id"]
-        accounts.set_billing(user["id"], stripe_customer=customer)
+    def new_customer():
+        cid = stripe.create_customer({"email": user["email"], "name": user.get("name") or None,
+                                      "metadata": {"uid": user["id"]}})["id"]
+        accounts.set_billing(user["id"], stripe_customer=cid)
+        return cid
+
+    customer = user.get("stripe_customer") or new_customer()
     sub_data = {"metadata": {"uid": user["id"]}}
     # still in the free month: keep the free days, the first payment is taken when they end
     if user["plan"] == "trial" and user["access_until"] - now >= MIN_TRIAL:
@@ -210,7 +221,17 @@ def checkout(accounts, stripe, user, plan, success_url, cancel_url, now=None):
               "managed_payments": {"enabled": False}}
     if os.environ.get("STRIPE_TAX", "0").strip() == "1":
         params.update(automatic_tax={"enabled": True}, customer_update={"address": "auto"})
-    session = stripe.create_checkout(params)
+    try:
+        session = stripe.create_checkout(params)
+    except BillingError as e:
+        if not (_missing_customer(e) and user.get("stripe_customer")):
+            raise
+        # the saved customer is not in this Stripe account (made with the test key, or deleted):
+        # make a new one in this account and try once more
+        _log.warning("Stripe customer %s of account %s is missing; making a new one",
+                     user["stripe_customer"], user["id"])
+        params["customer"] = new_customer()
+        session = stripe.create_checkout(params)
     return session["url"]
 
 
@@ -220,7 +241,12 @@ def portal(stripe, user, return_url):
         raise BillingError(503, "Payments are not set up on the server yet.")
     if not user.get("stripe_customer"):
         raise BillingError(409, "There is no subscription to manage yet. Choose a plan first.")
-    return stripe.create_portal({"customer": user["stripe_customer"], "return_url": return_url})["url"]
+    try:
+        return stripe.create_portal({"customer": user["stripe_customer"], "return_url": return_url})["url"]
+    except BillingError as e:
+        if _missing_customer(e):
+            raise BillingError(409, "There is no subscription to manage yet. Choose a plan first.") from None
+        raise
 
 
 def cancel_for_delete(stripe, user):
