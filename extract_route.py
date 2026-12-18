@@ -81,8 +81,29 @@ def canon(token, state=None):
     return f"{p}{n}", f"{state or 'ST'}-{p}-{n}"
 
 
+# California (Caltrans TR-0772) prints bare, zero-padded route numbers with a direction:
+# '005S', '060E', '101N'.  The number alone does not say Interstate / US / State Route.
+CA_INTERSTATES = {5, 8, 10, 15, 40, 80, 105, 110, 205, 210, 215, 238, 280, 305, 380, 405,
+                  505, 580, 605, 680, 710, 780, 805, 880, 980}
+CA_US_ROUTES = {6, 50, 95, 97, 101, 199, 395}
+CA_ROUTE_RE = re.compile(r"(?<![\w/])(\d{3})([NSEW])\b")
+
+
+def ca_route(num):
+    """Caltrans route number -> printed-style designation: 5 -> 'I-5', 101 -> 'US-101', 60 -> 'CA-60'."""
+    n = int(num)
+    if n in CA_INTERSTATES:
+        return f"I-{n}"
+    if n in CA_US_ROUTES:
+        return f"US-{n}"
+    return f"CA-{n}"
+
+
 def roads_in_text(text):
-    return {canon(m.group(0))[0] for m in ROAD_RE.finditer(text)}
+    keys = {canon(m.group(0))[0] for m in ROAD_RE.finditer(text)}
+    if "STATE OF CALIFORNIA" in text.upper():
+        keys |= {canon(ca_route(m.group(1)))[0] for m in CA_ROUTE_RE.finditer(text)}
+    return keys
 
 
 # ---------------------------------------------------------------- verify

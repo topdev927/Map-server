@@ -47,6 +47,7 @@ Settings (environment variables):
   LEGAL_NAME, CONTACT_EMAIL, LEGAL_STATE
                  business details shown on /terms and /privacy, see legal.py
 """
+import datetime
 import json
 import logging
 import os
@@ -421,9 +422,33 @@ def order(req: OrderRequest):
     return {"legs": ordered, "confident": confident}
 
 
+UNREAD_LOG = os.path.join(os.environ.get("DATA_DIR") or os.path.dirname(os.path.abspath(__file__)), "unread_permits.jsonl")
+
+
+def _note_unread(e):
+    """A permit no reader could read: log it, and add one line (state, time, reason; never the PDF)
+    to unread_permits.jsonl, so the most common missing states can be added to the rules first."""
+    logging.getLogger("uvicorn.error").warning("permit not read (state %s): %s", e.state or "?", e)
+    try:
+        with open(UNREAD_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                                "state": e.state, "reason": str(e)[:500]}) + "\n")
+    except OSError:
+        pass
+
+
+@app.on_event("startup")
+def _check_readers():
+    b = reader.backends()
+    if not b["fallback_ready"]:
+        logging.getLogger("uvicorn.error").warning(
+            "No fallback permit reader: only %s permits can be read. Set ANTHROPIC_API_KEY, or run Ollama "
+            "with '%s' (ollama pull %s).", "/".join(b["rules_states"]), b["ollama"]["model"], b["ollama"]["model"])
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "accounts": True}
+    return {"ok": True, "accounts": True, "readers": reader.backends()}
 
 
 @app.post("/v1/extract", dependencies=[Depends(require_access)])
@@ -436,7 +461,8 @@ def extract(file: UploadFile = File(...)):
     try:
         leg, text, method = reader.read_permit(data, llm=app.state.llm)
     except reader.NoBackend as e:
-        raise HTTPException(422, str(e))
+        _note_unread(e)
+        raise HTTPException(422, e.user_message)
     except RuntimeError as e:      # e.g. scanned PDF without a text layer
         raise HTTPException(422, str(e))
     except Exception as e:  # noqa: BLE001

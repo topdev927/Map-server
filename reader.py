@@ -22,7 +22,52 @@ OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
 
 
 class NoBackend(Exception):
-    pass
+    """str(e) is the technical reason (for logs).  e.user_message is what the driver sees;
+    e.state is the permit's state when it could be guessed."""
+    def __init__(self, detail, user_message=None, state=None):
+        super().__init__(detail)
+        self.user_message = user_message or detail
+        self.state = state
+
+
+STATE_NAMES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California", "CO": "Colorado",
+    "CT": "Connecticut", "DE": "Delaware", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho",
+    "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan", "MN": "Minnesota",
+    "MS": "Mississippi", "MO": "Missouri", "MT": "Montana", "NE": "Nebraska", "NV": "Nevada",
+    "NH": "New Hampshire", "NJ": "New Jersey", "NM": "New Mexico", "NY": "New York", "NC": "North Carolina",
+    "ND": "North Dakota", "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee", "TX": "Texas",
+    "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington", "WV": "West Virginia",
+    "WI": "Wisconsin", "WY": "Wyoming",
+}
+
+
+def guess_state(text):
+    """The issuing state, from the permit header ('STATE OF ARIZONA', 'Arizona Department of
+    Transportation', 'NEVADA DOT' ...), or None.  Only the top of the first page is searched:
+    addresses lower down name other states."""
+    head = (text or "")[:600].upper()
+    hits = [(head.find(n.upper()), code) for code, n in STATE_NAMES.items() if n.upper() in head]
+    # 'WEST VIRGINIA' also contains 'VIRGINIA': prefer the longer name at the same place
+    hits = [h for h in hits if not any(o[0] <= h[0] and len(STATE_NAMES[o[1]]) > len(STATE_NAMES[h[1]])
+                                       and STATE_NAMES[h[1]].upper() in STATE_NAMES[o[1]].upper() for o in hits)]
+    return min(hits)[1] if hits else None
+
+
+def backends():
+    """Which readers this server can use right now (for /health and the startup check)."""
+    models = ollama_models()
+    model_ok = bool(models) and any(m == OLLAMA_MODEL or m.split(":")[0] == OLLAMA_MODEL.split(":")[0] for m in models)
+    mode = os.environ.get("EXTRACTOR", "auto").lower()
+    claude = bool(os.environ.get("ANTHROPIC_API_KEY")) and mode in ("auto", "claude")
+    ollama = model_ok and mode in ("auto", "ollama")
+    return {"mode": mode,
+            "rules_states": list(R.KNOWN_STATES),
+            "ollama": {"running": models is not None, "model": OLLAMA_MODEL, "model_installed": model_ok},
+            "claude": claude,
+            "fallback_ready": ollama or claude}
 
 
 # ------------------------------------------------------------- rules backend
@@ -195,5 +240,12 @@ def read_permit(data, mode=None, llm=None):
 
     if best:
         return best[:3]   # nothing passed cleanly: return the best attempt; the caller shows its problems
+    st = guess_state(text)
+    who = f"{STATE_NAMES[st]} permits" if st else "this permit layout"
     raise NoBackend("No free reader could read this permit. Tried: " + "; ".join(tried) +
-                    ". To handle new layouts, install Ollama (ollama.com) and run: ollama pull " + OLLAMA_MODEL)
+                    ". To handle new layouts, install Ollama (ollama.com) and run: ollama pull " + OLLAMA_MODEL +
+                    ", or set ANTHROPIC_API_KEY.",
+                    user_message=f"We can't read {who} yet. We've been notified and are working on it. "
+                                 "Permits from " + ", ".join(STATE_NAMES[s] for s in R.KNOWN_STATES[:-1]) +
+                                 f" and {STATE_NAMES[R.KNOWN_STATES[-1]]} can be read now.",
+                    state=st)

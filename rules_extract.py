@@ -267,6 +267,52 @@ def parse_al(text):
     return steps, origin, dest
 
 
+# -------------------------------------------------------------- CA layout
+def parse_ca(text):
+    """Caltrans TR-0772: one dash-separated road list under AUTHORIZED HIGHWAYS, e.g.
+    '* from AZ LINE 40 - 040W - 015S - 060E - to COUNTRY VILLAGE RD exit (MISSION BLVD S/B OFF RAMP) *'.
+    A '*' at either end means city/county permits may be needed for that end."""
+    from extract_route import CA_ROUTE_RE, ca_route
+    t = text.replace(MINUS, "-")
+    o = re.search(r"ORIGIN:\s*(.*?)\s+DESTINATION:\s*(.*)", t)
+    origin, dest = o.group(1).strip(), o.group(2).strip()
+    sec = t.split("AUTHORIZED HIGHWAYS", 1)[1].split("\n", 1)[1]
+    sec = sec.split("PILOT CAR", 1)[0]
+    m = (re.search(r"(\*)\s*from\s+(.*?)\s*(\*)", sec, re.S | re.I)          # * from ... *
+         or re.search(r"(\*?)\s*from\s+(.*?)\s*(\*?)\s*$", sec, re.M | re.I))  # unstarred: one line
+    if not m:
+        raise UnknownLayout("California permit without a 'from ...' route")
+    body = re.sub(r"\s+", " ", m.group(2)).strip()
+    route_end = m.end()
+    toks = [x.strip() for x in re.split(r"\s+-\s+", body) if x.strip()]
+    steps = []
+
+    def add(road, text_, flags, direction=None, exit_=None, action="continue"):
+        steps.append({"seq": len(steps) + 1, "road": road, "direction": direction, "action": action,
+                      "exit": exit_, "miles": None, "cumulative_miles": None,
+                      "instruction": text_, "route_label_raw": text_, "flags": sorted(set(flags))})
+
+    for i, tok in enumerate(toks):
+        rm = CA_ROUTE_RE.fullmatch(tok)
+        if rm:
+            add(ca_route(rm.group(1)), tok, [], direction=rm.group(2))
+        elif i == 0:
+            # start: 'AZ LINE 8' (state line, the next token is the same road) or 'CO RD 18C' (local road)
+            local = not re.match(r"^[A-Z]{2} LINE\b", tok, re.I)
+            add(None, "from " + tok, ["county_road"] if local else [])
+        else:
+            # end: 'to CAMINO DEL NORTE exit (CAMINO DEL NORTE W/B OFF RAMP exit number 22)'
+            ex = re.search(r"exit\s+(?:number\s+)?(\d+[A-Z]?)\b", tok, re.I)
+            add(None, tok, ["ramp"], exit_=ex.group(1) if ex else None, action="ramp_exit")
+    # lines printed after the route: closures and other route-specific notes
+    tail = sec[route_end:]
+    notes = [re.sub(r"\s+", " ", x).strip() for x in re.split(r"\n(?=\s*[NSEW]/B\b)", tail) if x.strip()]
+    if m.group(1) or m.group(3):
+        notes.append("City and/or County permits may be required where * is shown in the route "
+                     "(" + ("start" if m.group(1) and not m.group(3) else "end" if m.group(3) and not m.group(1) else "start and end") + ").")
+    return steps, origin, dest, notes
+
+
 # --------------------------------------------------- permit-level fields
 def sect(text, start, ends):
     if start not in text:
@@ -322,6 +368,10 @@ def latlon(txt):
     return [float(m.group(1)), float(m.group(2))] if m else None
 
 
+# States whose permit layouts the rules can read (keep in step with parse_pdf below).
+KNOWN_STATES = ("AL", "CA", "GA", "LA", "MS", "NM", "SC", "TX")
+
+
 class UnknownLayout(Exception):
     """The PDF does not match any layout this module knows."""
 
@@ -331,7 +381,9 @@ def parse_pdf(f):
     pdf = pdfplumber.open(f)
     text = page_lines(pdf)
     flat = text.replace(MINUS, "-")
-    if "OF ALABAMA" in flat.upper():
+    if "STATE OF CALIFORNIA" in flat.upper() and "TRANSPORTATION PERMIT" in flat.upper():
+        state = "CA"
+    elif "OF ALABAMA" in flat.upper():
         state = "AL"
     elif "Louisiana Department" in flat:
         state = "LA"
@@ -359,6 +411,9 @@ def parse_pdf(f):
     elif state == "SC":
         steps, origin, dest = parse_sc(text)
         layout = "instruction_miles_list"
+    elif state == "CA":
+        steps, origin, dest, ca_notes = parse_ca(text)
+        layout = "caltrans_road_list"
     elif state == "LA":
         steps, origin, dest, total_declared = parse_la(text)
         layout = "driving_instructions_miles_first"
@@ -370,7 +425,7 @@ def parse_pdf(f):
     num = {
         "AL": r"PERMIT NO\.\s*\*?\s*(\d+)", "LA": r"Permit Number:\s*([\d-]+)",
         "NM": r"Permit Number:\s*(\w+)", "TX": r"Permit Number:\s*(\d+)",
-        "GA": r"PERMIT # (\w+)", "SC": r"PERMIT #:\s*(\w+)", "MS": r"Permit #\s*(\d+)",
+        "GA": r"PERMIT # (\w+)", "CA": r"\b([a-z]\d{2}-\d{4,})\b", "SC": r"PERMIT #:\s*(\w+)", "MS": r"Permit #\s*(\d+)",
     }[state]
     pn = re.search(num, flat).group(1)
     dates = {
@@ -380,8 +435,11 @@ def parse_pdf(f):
         "TX": r"Effective:\s*(\S+)\s.*?Expiration:\s*(\S+)",
         "GA": r"Valid:\s*(\S+) to (\S+)", "SC": r"Valid From:\s*(\S+)\s+To:\s*(\S+)",
         "MS": r"Valid From:\s*(\S+)\s+To:\s*(\S+)",
+        "CA": r"FROM:\s*(\d[\d/ ]*\d)\s.*?\bTO:\s*(\d[\d/ ]*\d)",
     }[state]
     d = re.search(dates, flat, re.S)
+    if d and state == "CA":      # pdfplumber splits '12/04/2026' into '12/0 4/2026'
+        d = re.search(r"(\S+) (\S+)", d.group(1).replace(" ", "") + " " + d.group(2).replace(" ", ""))
 
     def dim(label_patterns):
         for p in label_patterns:
@@ -391,16 +449,18 @@ def parse_pdf(f):
         return None
 
     dims = {
-        "width": dim([r"Overall Width:\s*(\d+'\s*\d*\"?)", r"Loaded Width:\s*(\d+'\s*\d*\"?)", r"Max\. Width:\s*(\d+'\s*\d*)", r"WIDTH\s+(\d+'\s*\d*\"?)", r"Width:\s*(\d+['\-]\s*\d*\"?)"]),
-        "height": dim([r"Overall Height:\s*(\d+'\s*\d*\"?)", r"Loaded Height:\s*(\d+'\s*\d*\"?)", r"Max Height:\s*(\d+'\s*\d*)", r"HEIGHT\s+(\d+'\s*\d*\"?)", r"Height:\s*(\d+['\-]\s*\d*\"?)"]),
-        "length": dim([r"Overall Length:\s*(\d+'\s*\d*\"?)", r"Loaded Length:\s*(\d+'\s*\d*\"?)", r"Max\. Length:\s*(\d+'\s*\d*)", r"LENGTH\s+(\d+'\s*\d*\"?)", r"(?<!Trailer )(?<!Load )Length:\s*(\d+['\-]\s*\d*\"?)"]),
+        "width": dim([r"MAXIMUM WIDTH:\s*(\d+'\s*\d*\"?)", r"Overall Width:\s*(\d+'\s*\d*\"?)", r"Loaded Width:\s*(\d+'\s*\d*\"?)", r"Max\. Width:\s*(\d+'\s*\d*)", r"WIDTH\s+(\d+'\s*\d*\"?)", r"Width:\s*(\d+['\-]\s*\d*\"?)"]),
+        "height": dim([r"MAXIMUM HEIGHT:\s*(\d+'\s*\d*\"?)", r"Overall Height:\s*(\d+'\s*\d*\"?)", r"Loaded Height:\s*(\d+'\s*\d*\"?)", r"Max Height:\s*(\d+'\s*\d*)", r"HEIGHT\s+(\d+'\s*\d*\"?)", r"Height:\s*(\d+['\-]\s*\d*\"?)"]),
+        "length": dim([r"MAXIMUM OVERALL LENGTH:\s*(\d+'\s*\d*\"?)", r"Overall Length:\s*(\d+'\s*\d*\"?)", r"Loaded Length:\s*(\d+'\s*\d*\"?)", r"Max\. Length:\s*(\d+'\s*\d*)", r"LENGTH\s+(\d+'\s*\d*\"?)", r"(?<!Trailer )(?<!Load )Length:\s*(\d+['\-]\s*\d*\"?)"]),
         "gross_weight_lbs": dim([r"Gross Vehicle Weight \(lbs\):\s*([\d,]+)", r"Gross Weight:\s*([\d,]+)", r"WEIGHT\(LBS\)\s+(\d+)", r"Loaded Weight:\s*([\d,]+)", r"GVW:\s*([\d,]+)", r"Weight:\s+([\d,]+)\s+Axles"]),
     }
     dims = {k: (v.strip() if isinstance(v, str) else v) for k, v in dims.items()}
     dims["gross_weight_lbs"] = int(dims["gross_weight_lbs"].replace(",", "")) if dims["gross_weight_lbs"] else None
 
     # restrictions: only the permit-specific blocks, not the boilerplate
-    if state == "AL":
+    if state == "CA":
+        items = ca_notes
+    elif state == "AL":
         blk = sect(flat, "SPECIAL REQUIREMENTS", ["THIS IS AN ORIGINAL"])
         items = [re.sub(r"\s+", " ", x).strip() for x in re.split(r"\.,\s*", blk) if x.strip()]
     elif state == "LA":
